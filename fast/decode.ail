@@ -1,71 +1,127 @@
 ## The fast engine's decoder: tANS decode tables and the block decode loop (fast.ail has the format).
 
-## Decode table, one entry per state: base + nbits * 4096 + symbol * 65536.
-fn dtable(cnt List[int], l int) List[int]
+## floor(log2 x) for 1 <= x < 2^16, by halving.
+fn hbit(x int) int
+    mut v := x
+    mut e := 0
+    if v >= 256
+        v = v.shr(8)
+        e = 8
+    if v >= 16
+        v = v.shr(4)
+        e += 4
+    if v >= 4
+        v = v.shr(2)
+        e += 2
+    if v >= 2
+        e += 1
+    e
+
+## The FSE spread written straight into a 2^l table (entry = symbol), then each entry
+## rewritten to base + nbits * 4096 + symbol * 65536. `cnt` is used up as the next-state
+## counters.
+fn dtable(mut cnt List[int], l int) List[int]
     t := (1).shl(l)
-    tsym := spread(cnt, l)
-    mut nxt := [x for x in cnt]
+    m := t - 1
+    step := t.shr(1) + t.shr(3) + 3
     mut tab := [0 for _ in 0..t]
+    mut pos := 0
+    for s in 0..cnt.len()
+        c := cnt[s]
+        for _ in 0..c
+            tab[pos] = s
+            pos = (pos + step).bit_and(m)
     for u in 0..t
-        s := tsym[u]
-        x := nxt[s]
-        nxt[s] += 1
-        nb := l - ilog2(x)
+        s := tab[u]
+        x := cnt[s]
+        cnt[s] = x + 1
+        nb := l - hbit(x)
         tab[u] = (x.shl(nb) - t) + nb.shl(12) + s.shl(16)
     tab
 
-## k bits at bit position bp of src, zero past the end.
-fn rd(src List[u8], bp int, k int) int
-    mut v := 0
-    for i in 0..k
-        q := bp + i
-        b := if q / 8 < src.len() then src[q / 8].to_int().shr(q % 8).bit_and(1) else 0
-        v = v.bit_or(b.shl(i))
-    v
+## Literal/length entries also carry, for a length symbol, its extra-bit count (bits
+## 28..31) and MINLEN + base (bits 32 up). BAD (bit 25) marks a symbol that may not
+## appear: the end-of-block code, or any length when the block has no distances.
+BAD := 33554432
+
+fn ltable(mut cnt List[int], nodist bool) List[int]
+    mut tab := dtable(mut cnt, LL)
+    for u in 0..TL
+        e := tab[u]
+        sym := e.shr(16)
+        if sym >= 256
+            if sym == EOB or nodist
+                tab[u] = e + BAD
+            else
+                lc := sym - 257
+                tab[u] = e + len_extra(lc).shl(28) + (MINLEN + len_base(lc)).shl(32)
+    tab
+
+## Distance entries: base + nbits * 4096, extra-bit count (bits 16..23), base (bits 24 up).
+fn dist_table(mut cnt List[int]) List[int]
+    mut tab := dtable(mut cnt, LD)
+    for u in 0..TD
+        e := tab[u]
+        dc := e.shr(16)
+        tab[u] = e.bit_and(65535) + dist_extra(dc).shl(16) + dist_base(dc).shl(24)
+    tab
 
 ## Decodes `n` bytes of a block made by `compress`; a damaged block, or one from another
 ## format version, gives an empty list (the caller checks the length and the CRC).
 pub fn decompress(src List[u8], n int) List[u8]
-    if src.len() < 2 or src[0].to_int() != VERSION
+    end := src.len()
+    if end < 2 or src[0].to_int() != VERSION
         return []
     mut lcnt := [0 for _ in 0..NLIT]
     mut dcnt := [0 for _ in 0..NDIST]
+    # the counts: a bit accumulator over the header, zero past the end
+    mut hp := 1
+    mut hacc := 0
+    mut hn := 0
     mut bp := 8
     mut lsum := 0
     mut dsum := 0
     for i in 0..NLIT + NDIST
-        bl := rd(src, bp, 4)
-        bp += 4
+        while hn < 24
+            if hp < end
+                hacc = hacc.bit_or(src[hp].to_int().shl(hn))
+            hp += 1
+            hn += 8
+        bl := hacc.bit_and(15)
         mut c := 0
+        mut used := 4
         if bl > 0
-            c = (1).shl(bl - 1) + rd(src, bp, bl - 1)
-            bp += bl - 1
+            c = (1).shl(bl - 1) + hacc.shr(4).bit_and((1).shl(bl - 1) - 1)
+            used += bl - 1
+        hacc = hacc.shr(used)
+        hn -= used
+        bp += used
         if i < NLIT
             lcnt[i] = c
             lsum += c
         else
             dcnt[i - NLIT] = c
             dsum += c
-    if bp > src.len() * 8
+    if bp > end * 8
         return []
     if (lsum != TL and lsum != 0) or (dsum != TD and dsum != 0)
         return []
     if lsum == 0 and n > 0
         return []
-    hp := (bp + 7) / 8
-    if hp + 4 > src.len()
+    h := (bp + 7) / 8
+    if h + 4 > end
         return []
-    mlen := src[hp].to_int()
-        + src[hp + 1].to_int().shl(8)
-        + src[hp + 2].to_int().shl(16)
-        + src[hp + 3].to_int().shl(24)
-    mstart := hp + 4
+    mlen := src[h].to_int()
+        + src[h + 1].to_int().shl(8)
+        + src[h + 2].to_int().shl(16)
+        + src[h + 3].to_int().shl(24)
+    mstart := h + 4
     mend := mstart + mlen
-    if mend > src.len()
+    if mend > end
         return []
-    lt := if lsum > 0 then dtable(lcnt, LL) else [0]
-    dt := if dsum > 0 then dtable(dcnt, LD) else [0]
-    mut out := [(0).to_u8() for _ in 0..n]
+    lt := if lsum > 0 then ltable(mut lcnt, dsum == 0) else [BAD]
+    dt := if dsum > 0 then dist_table(mut dcnt) else [0]
+    mut out := zeros(n)
     mut p := mstart
     mut acc := 0
     mut nb := 0
@@ -84,64 +140,73 @@ pub fn decompress(src List[u8], n int) List[u8]
     mut p2 := mend
     mut acc2 := 0
     mut nb2 := 0
-    end := src.len()
     mut o := 0
-    mut side := 0
     while o < n
-        # refill to more than 48 bits: a literal/length symbol and a distance symbol need 22
-        while nb <= 48
-            if p < mend
-                acc = acc.bit_or(src[p].to_int().shl(nb))
-                p += 1
-            nb += 8
-        e := if side == 0 then lt[s0] else lt[s1]
+        # a literal/length symbol and a distance symbol take at most 22 bits
+        if nb <= 24
+            if p + 4 <= mend
+                acc = acc.bit_or((src[p].to_int() + src[p + 1].to_int().shl(8) + src[p + 2].to_int().shl(16) + src[p + 3].to_int().shl(24)).shl(nb))
+                p += 4
+                nb += 32
+            else
+                while nb <= 48
+                    if p < mend
+                        acc = acc.bit_or(src[p].to_int().shl(nb))
+                        p += 1
+                    nb += 8
+        e := lt[s0]
         bits := e.shr(12).bit_and(15)
-        ns := e.bit_and(4095) + acc.bit_and((1).shl(bits) - 1)
+        s0 = s1
+        s1 = e.bit_and(4095) + acc.bit_and((1).shl(bits) - 1)
         acc = acc.shr(bits)
         nb -= bits
-        if side == 0
-            s0 = ns
-        else
-            s1 = ns
-        side = 1 - side
-        sym := e.shr(16)
-        if sym < 256
-            out[o] = sym.to_u8()
+        if e < 16777216
+            out[o] = e.shr(16).to_u8()
             o += 1
             continue
-        if sym == EOB or dsum == 0
-            return []
-        lc := sym - 257
-        if lc >= 32
+        if e.bit_and(BAD) != 0
             return []
         # extra bits: up to 6 for a length and 19 for a distance
-        while nb2 <= 32
-            if p2 < end
-                acc2 = acc2.bit_or(src[p2].to_int().shl(nb2))
-                p2 += 1
-            nb2 += 8
-        k := len_extra(lc)
-        ml2 := MINLEN + len_base(lc) + acc2.bit_and((1).shl(k) - 1)
+        if nb2 <= 24
+            if p2 + 4 <= end
+                acc2 = acc2.bit_or((src[p2].to_int() + src[p2 + 1].to_int().shl(8) + src[p2 + 2].to_int().shl(16) + src[p2 + 3].to_int().shl(24)).shl(nb2))
+                p2 += 4
+                nb2 += 32
+            else
+                while nb2 <= 32
+                    if p2 < end
+                        acc2 = acc2.bit_or(src[p2].to_int().shl(nb2))
+                        p2 += 1
+                    nb2 += 8
+        k := e.shr(28).bit_and(15)
+        ml := e.shr(32) + acc2.bit_and((1).shl(k) - 1)
         acc2 = acc2.shr(k)
-        nb2 -= k
         de := dt[sd]
         dbits := de.shr(12).bit_and(15)
         sd = de.bit_and(4095) + acc.bit_and((1).shl(dbits) - 1)
         acc = acc.shr(dbits)
         nb -= dbits
-        dc := de.shr(16)
-        if dc >= NDIST
-            return []
-        dk := dist_extra(dc)
-        dist := dist_base(dc) + acc2.bit_and((1).shl(dk) - 1)
+        dk := de.shr(16).bit_and(255)
+        dist := de.shr(24) + acc2.bit_and((1).shl(dk) - 1)
         acc2 = acc2.shr(dk)
-        nb2 -= dk
-        if dist > o or o + ml2 > n
+        nb2 -= k + dk
+        if dist > o or o + ml > n
             return []
-        at := o - dist
-        for i in 0..ml2
-            out[o + i] = out[at + i]
-        o += ml2
+        copy_match(mut out, o - dist, o, ml)
+        o += ml
     if o != n or s0 != 0 or s1 != 0 or sd != 0
         return []
     out
+
+## `n` zero bytes. A filling comprehension costs 10 instructions a byte; doubling with
+## `extend` copies a word at a time.
+fn zeros(n int) List[u8]
+    mut z := [(0).to_u8() for _ in 0..n.min(256)]
+    while z.len() < n
+        k := (n - z.len()).min(z.len())
+        z.extend(z[0..k])
+    z
+
+fn copy_match(mut out List[u8], at int, o int, l int)
+    for i in 0..l
+        out[o + i] = out[at + i]
