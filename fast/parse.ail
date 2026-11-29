@@ -1,7 +1,11 @@
 ## The fast engine's parse: LZ77 with a hash chain and one-step lazy matching (fast.ail has the format).
 
-## (1).shl(HBITS) - 1, as a literal.
-HMASK := 65535
+## log2 of the hash table size, and (1).shl(HBITS) - 1 as a literal.
+HBITS := 18
+HMASK := 262143
+
+## log2 of the positions without a match after which the parse steps one more byte.
+SKIP := 6
 
 ## The hash of the 4-byte little-endian word at a position.
 fn hash4(v int) int
@@ -16,7 +20,7 @@ fn words(d List[u8]) List[u32]
     mut w := List[u32]()
     mut v := d[0].to_int().shl(8) + d[1].to_int().shl(16) + d[2].to_int().shl(24)
     for i in 0..n - 3
-        v = v.shr(8) + d[i + 3].to_int().shl(24)
+        v = v.shr(8).bit_or(d[i + 3].to_int().shl(24))
         w.push(v.to_u32())
     w
 
@@ -101,6 +105,7 @@ fn parse_into(
 )
     n := d.len()
     last := n - MINLEN
+    mut misses := 0
     mut pos := 0
     while pos < n
         f := find(w, head, prev, pos, n, depth)
@@ -110,10 +115,16 @@ fn parse_into(
             prev[pos] = head[h]
             head[h] = (pos + 1).to_u32()
         if l == 0
-            toks.push(d[pos].to_int())
-            dists.push(0)
-            pos += 1
+            # incompressible stretches: after each 2^SKIP positions with no match, step one further
+            step := 1 + misses.shr(SKIP)
+            misses += 1
+            stop := (pos + step).min(n)
+            while pos < stop
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
             continue
+        misses = 0
         # lazy: a longer match one byte later wins
         mut ml := l
         mut md := f.1
