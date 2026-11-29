@@ -566,10 +566,31 @@ struct Item
     kind int
     size int
     mtime int
+    mode int
+    target str
 
-## The directories, then the files sorted by extension and name, as 7-Zip orders a
-## solid archive, so files alike share blocks. Links are not stored yet (skipped with
-## a note), until AIL can read and make them.
+## The permission bits kept and restored: rwx for user, group and others. Set-id and
+## sticky bits are dropped, as tar does for a user who is not root.
+MODE_MASK := 511
+
+## One entry to add: a directory, a file, or a link (its bytes are its target).
+fn item(p str, kind int, size int, mtime int) Item ! fs.IoError
+    mut it := Item(
+        path: p,
+        name: stored_name(p),
+        kind: kind,
+        size: size,
+        mtime: mtime,
+        mode: 0,
+        target: "",
+    )
+    if kind == 2
+        it.target = fs.read_link(p)?
+        it.size = it.target.to_bytes().len()
+    else
+        it.mode = fs.mode(p)?.bit_and(MODE_MASK)
+    it
+
 ## Does `name` match the shell pattern `pat` (`*`, `?`; a pattern without "/" is tried
 ## against the last path part too, so `-x '*.o'` excludes every object file)?
 fn glob_match(pat str, name str) bool
@@ -610,36 +631,18 @@ fn collect(paths List[str], skip List[str]) List[Item] ! CloveError | fs.IoError
     for p in paths
         m := fs.metadata(p)?
         if m.is_dir
-            dirs.push(Item(path: p, name: stored_name(p), kind: 1, size: 0, mtime: m.modified_ms))
+            dirs.push(item(p, 1, 0, m.modified_ms)?)
             for e in fs.scan(p, false)?.entries
                 if excluded(stored_name(e.path), skip)
                     continue
                 if e.is_link
-                    io.eprint("clove: skipping the link {e.path}")
+                    files.push(item(e.path, 2, 0, e.modified_ms)?)
                 elif e.is_dir
-                    dirs.push(Item(
-                        path: e.path,
-                        name: stored_name(e.path),
-                        kind: 1,
-                        size: 0,
-                        mtime: e.modified_ms,
-                    ))
+                    dirs.push(item(e.path, 1, 0, e.modified_ms)?)
                 else
-                    files.push(Item(
-                        path: e.path,
-                        name: stored_name(e.path),
-                        kind: 0,
-                        size: e.size,
-                        mtime: e.modified_ms,
-                    ))
+                    files.push(item(e.path, 0, e.size, e.modified_ms)?)
         else
-            files.push(Item(
-                path: p,
-                name: stored_name(p),
-                kind: 0,
-                size: m.size,
-                mtime: m.modified_ms,
-            ))
+            files.push(item(p, 0, m.size, m.modified_ms)?)
     for it in dirs
         if not safe(it.name)
             return Usage(text: "refusing the name {it.path}")
@@ -764,12 +767,14 @@ fn cmd_add(
             kind: it.kind,
             size: it.size,
             off: w.pos,
-            mode: 0,
+            mode: it.mode,
             mtime: it.mtime,
             nl0: nl0,
             nls: 0,
         )
-        if it.kind == 0
+        if it.kind == 2
+            f.nls = w.add(it.target.to_bytes(), 0)?
+        elif it.kind == 0
             mut done := 0
             mut kind := 0
             while done < it.size
@@ -834,6 +839,45 @@ fn spill(a Archive, i int, blk List[u8], dir str, fi0 int) int ! fs.IoError
         k += 1
     fi
 
+## Copies the bytes of block `i` that belong to links into their targets (`links` are the
+## links' positions in the index, `targets` their bytes so far).
+fn gather_links(a Archive, i int, blk List[u8], links List[int], mut targets List[List[u8]])
+    bs := i * a.bsize
+    be := bs + blk.len()
+    for j in 0..links.len()
+        f := a.files[links[j]]
+        if f.size > 0 and f.off < be and f.off + f.size > bs
+            lo := f.off.max(bs)
+            hi := (f.off + f.size).min(be)
+            targets[j].extend(blk[lo - bs..hi - bs])
+
+## After every file is written: the links, then modes and modified times (directories
+## last, so the files written into them do not move their times). Links come last of
+## all writes, so no file is ever written through one; a link that cannot be made (one
+## of that name exists, or the platform refuses) is reported and skipped.
+fn finish(a Archive, dir str, links List[int], targets List[List[u8]]) ! fs.IoError
+    for j in 0..links.len()
+        f := a.files[links[j]]
+        dest := dest_of(dir, f.name)
+        target := bytes.from_list(targets[j]).to_str() else ""
+        fs.symlink(target, dest) else err
+            io.eprint("clove: {f.name}: could not make the link to {target}")
+    for f in a.files
+        if f.kind == 0
+            dest := dest_of(dir, f.name)
+            if f.mode != 0
+                fs.set_mode(dest, f.mode.bit_and(MODE_MASK))?
+            if f.mtime != 0
+                fs.set_modified(dest, f.mtime)?
+    for k in 0..a.files.len()
+        f := a.files[a.files.len() - 1 - k]
+        if f.kind == 1
+            dest := dest_of(dir, f.name)
+            if f.mode != 0
+                fs.set_mode(dest, f.mode.bit_and(MODE_MASK))?
+            if f.mtime != 0
+                fs.set_modified(dest, f.mtime)?
+
 fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
     a := load_archive(archive)?
     for f in a.files
@@ -855,8 +899,13 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
                 if not made.contains(parent)
                     fs.make_dir(parent)?
                     made.add(parent)
-            if f.size == 0
+            if f.size == 0 and f.kind == 0
                 fs.write_bytes(dest, b"")?
+    mut links := List[int]()
+    for k in 0..a.files.len()
+        if a.files[k].kind == 2
+            links.push(k)
+    mut targets := [List[u8]() for _ in 0..links.len()]
     mut fi := 0
     mut lo := 0
     while lo < a.offs.len()
@@ -864,7 +913,10 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
         out := batch_decode(archive, a, lo, hi)?
         for i in lo..hi
             fi = spill(a, i, out[i], dir, fi)?
+            if links.len() > 0
+                gather_links(a, i, out[i], links, mut targets)
         lo = hi
+    finish(a, dir, links, targets)?
     for f in a.files
         print("{f.name}")
 
@@ -1858,6 +1910,42 @@ fn same_file(a str, b str) bool ! fs.IoError
     c := fast.compress(t, 8)
     assert(c.len() < 700)
     assert_eq(fast.decompress(c, 1000), t)
+
+## Modes, modified times and links come back out as they went in.
+@needs(fs) @test fn attributes_round_trip()
+    root := "{TEST_DIR}/attrs"
+    make_tree("{root}/in")?
+    exe := "{root}/in/src/tool.sh"
+    fs.write_text(exe, "#!/bin/sh\necho hi\n")?
+    fs.set_mode(exe, 493)?
+    fs.set_mode("{root}/in/src/one.txt", 416)?
+    fs.set_modified(exe, 1600000000000)?
+    fs.set_modified("{root}/in/src/one.txt", 1500000000000)?
+    fs.set_mode("{root}/in/emptydir", 448)?
+    fs.set_modified("{root}/in/emptydir", 1400000000000)?
+    mut linked := true
+    fs.symlink("one.txt", "{root}/in/src/link") else err
+        linked = false
+    arc := "{root}/t.clove"
+    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
+    cmd_extract(arc, "{root}/out")?
+    o := "{root}/out/{root}/in"
+    assert_eq(fs.metadata("{o}/src/tool.sh")?.modified_ms, 1600000000000)
+    assert_eq(fs.metadata("{o}/src/one.txt")?.modified_ms, 1500000000000)
+    assert_eq(fs.metadata("{o}/emptydir")?.modified_ms, 1400000000000)
+    assert_eq(fs.mode("{o}/src/tool.sh")?.bit_and(511), 493)
+    assert_eq(fs.mode("{o}/src/one.txt")?.bit_and(511), 416)
+    assert_eq(fs.mode("{o}/emptydir")?.bit_and(511), 448)
+    if linked
+        assert_eq(fs.read_link("{o}/src/link")?, "one.txt")
+        assert_eq(fs.read_text("{o}/src/link")?, fs.read_text("{root}/in/src/one.txt")?)
+        a := load_archive(arc)?
+        mut kinds := 0
+        for f in a.files
+            if f.kind == 2
+                kinds += 1
+                assert_eq(f.size, 7)
+        assert_eq(kinds, 1)
 
 @test fn unsafe_names_are_refused()
     for n in [

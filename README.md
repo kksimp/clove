@@ -53,8 +53,11 @@ CRC covers the whole index, so a damaged archive gives `clove.format`, never a t
 Blocks (default 1 MB for fast, 4 MB for max) are independent, so `a`, `x`, `t` and `read` work one block per
 core with `par for`, reading only the bytes they need, and `read FILE --range A:B` decodes only the blocks it needs.
 A block of bytes that look incompressible (random, already compressed) is stored without going
-through an engine (`probe/probe.ail`). Links are not stored yet; `mode` is written as 0 and
-the modified time is not restored yet (both wait on AIL's `std.fs` attribute calls).
+through an engine (`probe/probe.ail`). A symbolic link is stored as
+kind 2 with its target as its bytes. `x` writes every file first, then makes the links (so no
+file is ever written through one; a link that cannot be made is reported and skipped), then
+restores modes (the rwx bits only; set-id and sticky bits are dropped, as tar does for a user
+who is not root) and modified times, directories last.
 
 ## Trigram trailer (`CLX2`, `search/search.ail`)
 
