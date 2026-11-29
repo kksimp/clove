@@ -1,0 +1,463 @@
+## Format v3 (split streams): literals in their own tANS stream, decoded in a tight loop
+## with two states; sequences (literal run, match length, distance) in a second stream with
+## three states; extra bits in a forward stream; the decoder then runs one copy pass.
+##
+## Block layout: VERSION 3; varint nseq; varint nlit; the normalised counts (literals if
+## nlit > 0, then run, length and distance codes if nseq > 0; per symbol a 4-bit bit length,
+## the bits under the leading one, and after a zero a 4-bit run of further zeros), padded to
+## a byte; varint length and bytes of the literal stream (two starting states, then the
+## transition bits in decode order); varint length and bytes of the sequence stream (three
+## starting states, then per sequence the run, length and distance transition bits); the
+## extra-bits stream (per sequence run, length, distance extras) to the end of the block.
+## After the sequences, the remaining literals end the block.
+
+V3 := 3
+LLIT := 11
+TLIT := 2048
+LRUN := 9
+TRUN := 512
+LMLC := 9
+TMLC := 512
+LOFC := 9
+TOFC := 512
+NRUN := 104
+NMLC := 32
+
+## Literal run code for v >= 0: 0..15 direct, then 4 codes per power of two.
+fn run_code(v int) int
+    if v < 16
+        return v
+    e := ilog2(v)
+    16 + (e - 4) * 4 + v.shr(e - 2).bit_and(3)
+
+fn run_extra(code int) int
+    if code < 16 then 0 else (code - 16) / 4 + 2
+
+fn run_base(code int) int
+    if code < 16
+        return code
+    e := (code - 16) / 4 + 4
+    (4 + (code - 16) % 4).shl(e - 2)
+
+fn put_varint(mut out List[u8], v int)
+    mut x := v
+    while x >= 128
+        out.push((x.bit_and(127) + 128).to_u8())
+        x = x.shr(7)
+    out.push(x.to_u8())
+
+## Writes counts: 4-bit bit length, the bits under the leading one; a zero is followed by
+## a 4-bit count of further zeros.
+fn put_counts(mut hw Bits, cnt List[int])
+    mut i := 0
+    while i < cnt.len()
+        c := cnt[i]
+        bl := bitlen(c)
+        hw.put(bl, 4)
+        if bl > 1
+            hw.put(c - (1).shl(bl - 1), bl - 1)
+        i += 1
+        if bl == 0
+            mut r := 0
+            while r < 15 and i + r < cnt.len() and cnt[i + r] == 0
+                r += 1
+            hw.put(r, 4)
+            i += r
+
+## Encodes symbols `syms` with two interleaved states (symbol i uses state i % 2).
+fn lit_stream(syms List[int], cnt List[int], l int) List[u8]
+    t := (1).shl(l)
+    cum := cumul(cnt)
+    lg := shifts(cnt, l)
+    st := etable(cnt, cum, l)
+    mut ev := List[int]()
+    mut ek := List[int]()
+    mut x0 := t
+    mut x1 := t
+    k := syms.len()
+    for j in 0..k
+        i := k - 1 - j
+        if i % 2 == 0
+            x0 = enc_step(x0, syms[i], cnt, cum, lg, st, mut ev, mut ek)
+        else
+            x1 = enc_step(x1, syms[i], cnt, cum, lg, st, mut ev, mut ek)
+    mut w := Bits(out: List[u8](), acc: 0, n: 0)
+    w.put(x0 - t, l)
+    w.put(x1 - t, l)
+    m := ev.len()
+    for j in 0..m
+        i := m - 1 - j
+        w.put(ev[i], ek[i])
+    w.finish()
+    w.out
+
+## The v3 block for a parse.
+pub fn encode3(tk Toks) List[u8]
+    toks := tk.toks
+    dists := tk.dists
+    mut lits := List[int]()
+    mut runs := List[int]()
+    mut mls := List[int]()
+    mut ds := List[int]()
+    mut run := 0
+    for i in 0..toks.len()
+        t := toks[i]
+        if t < 256
+            lits.push(t)
+            run += 1
+        else
+            runs.push(run)
+            mls.push(t - 256)
+            ds.push(dists[i])
+            run = 0
+    nseq := runs.len()
+    nlit := lits.len()
+    mut flit := [0 for _ in 0..256]
+    for b in lits
+        flit[b] += 1
+    mut frun := [0 for _ in 0..NRUN]
+    mut fml := [0 for _ in 0..NMLC]
+    mut fof := [0 for _ in 0..NDIST]
+    mut rc := List[int]()
+    mut mc := List[int]()
+    mut oc := List[int]()
+    for i in 0..nseq
+        a := run_code(runs[i])
+        b := len_code(mls[i])
+        c := dist_code(ds[i])
+        frun[a] += 1
+        fml[b] += 1
+        fof[c] += 1
+        rc.push(a)
+        mc.push(b)
+        oc.push(c)
+    mut res := List[u8]()
+    res.push(V3.to_u8())
+    put_varint(mut res, nseq)
+    put_varint(mut res, nlit)
+    mut hw := Bits(out: res, acc: 0, n: 0)
+    lcnt := norm(flit, LLIT)
+    rcnt := norm(frun, LRUN)
+    mcnt := norm(fml, LMLC)
+    ocnt := norm(fof, LOFC)
+    if nlit > 0
+        put_counts(mut hw, lcnt)
+    if nseq > 0
+        put_counts(mut hw, rcnt)
+        put_counts(mut hw, mcnt)
+        put_counts(mut hw, ocnt)
+    hw.finish()
+    res = hw.out
+    if nlit > 0
+        ls := lit_stream(lits, lcnt, LLIT)
+        put_varint(mut res, ls.len())
+        res.extend(ls)
+    if nseq > 0
+        # sequence states, encoded backwards: distance, length, run per sequence
+        rcum := cumul(rcnt)
+        mcum := cumul(mcnt)
+        ocum := cumul(ocnt)
+        rlg := shifts(rcnt, LRUN)
+        mlg := shifts(mcnt, LMLC)
+        olg := shifts(ocnt, LOFC)
+        rst := etable(rcnt, rcum, LRUN)
+        mst := etable(mcnt, mcum, LMLC)
+        ost := etable(ocnt, ocum, LOFC)
+        mut ev := List[int]()
+        mut ek := List[int]()
+        mut xr := TRUN
+        mut xm := TMLC
+        mut xo := TOFC
+        for j in 0..nseq
+            i := nseq - 1 - j
+            # decode order per sequence: run, length, distance states, then their extras
+            c := oc[i]
+            ev.push(ds[i] - dist_base(c))
+            ek.push(dist_extra(c))
+            b := mc[i]
+            ev.push(mls[i] - len_base(b))
+            ek.push(len_extra(b))
+            a := rc[i]
+            ev.push(runs[i] - run_base(a))
+            ek.push(run_extra(a))
+            xo = enc_step(xo, c, ocnt, ocum, olg, ost, mut ev, mut ek)
+            xm = enc_step(xm, b, mcnt, mcum, mlg, mst, mut ev, mut ek)
+            xr = enc_step(xr, a, rcnt, rcum, rlg, rst, mut ev, mut ek)
+        mut w := Bits(out: List[u8](), acc: 0, n: 0)
+        w.put(xr - TRUN, LRUN)
+        w.put(xm - TMLC, LMLC)
+        w.put(xo - TOFC, LOFC)
+        m := ev.len()
+        for j in 0..m
+            i := m - 1 - j
+            w.put(ev[i], ek[i])
+        w.finish()
+        res.extend(w.out)
+    res
+
+## Header reader: bit position over the block.
+struct Rd
+    src List[u8]
+    bp int
+
+fn Rd.get(mut self, k int) int
+    v := rd(self.src, self.bp, k)
+    self.bp += k
+    v
+
+## Reads counts for `n` symbols; the sum must be 2^l (else an empty list).
+fn get_counts(mut r Rd, n int, l int) List[int]
+    mut cnt := [0 for _ in 0..n]
+    mut i := 0
+    mut sum := 0
+    while i < n
+        bl := r.get(4)
+        if bl == 0
+            i += 1 + r.get(4)
+            continue
+        if bl > l + 1
+            return []
+        c := (1).shl(bl - 1) + r.get(bl - 1)
+        cnt[i] = c
+        sum += c
+        i += 1
+    if sum != (1).shl(l) or i != n
+        return []
+    cnt
+
+fn get_varint(src List[u8], mut at List[int]) int
+    mut v := 0
+    mut sh := 0
+    while at[0] < src.len() and sh < 35
+        b := src[at[0]].to_int()
+        at[0] += 1
+        v = v.bit_or(b.bit_and(127).shl(sh))
+        if b < 128
+            return v
+        sh += 7
+    -1
+
+## Decode table for a sequence alphabet: base + nbits * 4096 + extra * 65536 + value * 2^21.
+fn dtable_seq(cnt List[int], l int, vbase List[int], vextra List[int]) List[int]
+    t := (1).shl(l)
+    tsym := spread(cnt, l)
+    mut nxt := [x for x in cnt]
+    mut tab := [0 for _ in 0..t]
+    for u in 0..t
+        s := tsym[u]
+        x := nxt[s]
+        nxt[s] += 1
+        nb := l - ilog2(x)
+        tab[u] = (x.shl(nb) - t) + nb.shl(12) + vextra[s].shl(16) + vbase[s].shl(21)
+    tab
+
+## The bytes [a, b) of src followed by 32 zero bytes, so the decoders can read ahead.
+fn padded(src List[u8], a int, b int) List[u8]
+    mut buf := src[a..b]
+    for _ in 0..32
+        buf.push((0).to_u8())
+    buf
+
+fn load32(buf List[u8], p int) int
+    buf[p].to_int()
+        + buf[p + 1].to_int().shl(8)
+        + buf[p + 2].to_int().shl(16)
+        + buf[p + 3].to_int().shl(24)
+
+## Decodes `nlit` literals from the literal stream; empty when damaged.
+fn decode_lits(buf List[u8], blen int, lt List[int], nlit int) List[u8]
+    mut lits := List[u8]()
+    mut acc := load32(buf, 0)
+    mut p := 4
+    mut nb := 32
+    mut s0 := acc.bit_and(TLIT - 1)
+    acc = acc.shr(LLIT)
+    mut s1 := acc.bit_and(TLIT - 1)
+    acc = acc.shr(LLIT)
+    nb -= 2 * LLIT
+    mut i := 0
+    while i + 2 <= nlit
+        if nb <= 30
+            acc = acc.bit_or(load32(buf, p).shl(nb))
+            p += 4
+            nb += 32
+        e0 := lt[s0]
+        lits.push(e0.shr(16).to_u8())
+        b0 := e0.shr(12).bit_and(15)
+        s0 = e0.bit_and(4095) + acc.bit_and((1).shl(b0) - 1)
+        acc = acc.shr(b0)
+        e1 := lt[s1]
+        lits.push(e1.shr(16).to_u8())
+        b1 := e1.shr(12).bit_and(15)
+        s1 = e1.bit_and(4095) + acc.bit_and((1).shl(b1) - 1)
+        acc = acc.shr(b1)
+        nb -= b0 + b1
+        i += 2
+        if p > blen + 8
+            return []
+    if i < nlit
+        if nb <= 30
+            acc = acc.bit_or(load32(buf, p).shl(nb))
+            p += 4
+            nb += 32
+        e0 := lt[s0]
+        lits.push(e0.shr(16).to_u8())
+        b0 := e0.shr(12).bit_and(15)
+        s0 = e0.bit_and(4095) + acc.bit_and((1).shl(b0) - 1)
+        nb -= b0
+    if s0 != 0 or s1 != 0 or p * 8 - nb > blen * 8
+        return []
+    lits
+
+fn run_bases() List[int]
+    [run_base(c) for c in 0..NRUN]
+
+fn run_extras() List[int]
+    [run_extra(c) for c in 0..NRUN]
+
+## Decodes a v3 block of `n` bytes; empty when damaged.
+pub fn decompress3(src List[u8], n int) List[u8]
+    mut at := [1]
+    nseq := get_varint(src, mut at)
+    nlit := get_varint(src, mut at)
+    if nseq < 0 or nlit < 0 or nlit > n
+        return []
+    mut r := Rd(src: src, bp: at[0] * 8)
+    mut lcnt := List[int]()
+    mut rcnt := List[int]()
+    mut mcnt := List[int]()
+    mut ocnt := List[int]()
+    if nlit > 0
+        lcnt = get_counts(mut r, 256, LLIT)
+        if lcnt.len() == 0
+            return []
+    if nseq > 0
+        rcnt = get_counts(mut r, NRUN, LRUN)
+        mcnt = get_counts(mut r, NMLC, LMLC)
+        ocnt = get_counts(mut r, NDIST, LOFC)
+        if rcnt.len() == 0 or mcnt.len() == 0 or ocnt.len() == 0
+            return []
+    if r.bp > src.len() * 8
+        return []
+    at[0] = (r.bp + 7) / 8
+    mut lits := List[u8]()
+    if nlit > 0
+        blen := get_varint(src, mut at)
+        if blen < 0 or at[0] + blen > src.len()
+            return []
+        buf := padded(src, at[0], at[0] + blen)
+        at[0] += blen
+        lits = decode_lits(buf, blen, dtable(lcnt, LLIT), nlit)
+        if lits.len() != nlit
+            return []
+    mut seqs := List[int]()
+    if nseq > 0
+        slen := src.len() - at[0]
+        sb := padded(src, at[0], src.len())
+        rt := dtable_seq(rcnt, LRUN, run_bases(), run_extras())
+        mt := dtable_seq(
+            mcnt,
+            LMLC,
+            [MINLEN + len_base(c) for c in 0..NMLC],
+            [len_extra(c) for c in 0..NMLC],
+        )
+        ot := dtable_seq(
+            ocnt,
+            LOFC,
+            [dist_base(c) for c in 0..NDIST],
+            [dist_extra(c) for c in 0..NDIST],
+        )
+        mut tab := rt
+        for e in mt
+            tab.push(e + TRUN)
+        for e in ot
+            tab.push(e + TRUN + TMLC)
+        seqs = decode_seqs(sb, slen, tab, nseq)
+        if seqs.len() != nseq
+            return []
+    run_seqs(lits, seqs, n)
+
+## Decodes `nseq` sequences, each packed as run + length * 2^26 + distance * 2^35; empty when
+## damaged. `tab` holds the run, length and distance tables at 0, TRUN and TRUN + TMLC.
+fn decode_seqs(sb List[u8], slen int, tab List[int], nseq int) List[int]
+    mut seqs := List[int]()
+    mut acc := load32(sb, 0)
+    mut p := 4
+    mut nb := 32 - LRUN - LMLC - LOFC
+    mut sr := acc.bit_and(TRUN - 1)
+    mut sm := TRUN + acc.shr(LRUN).bit_and(TMLC - 1)
+    mut so := TRUN + TMLC + acc.shr(LRUN + LMLC).bit_and(TOFC - 1)
+    acc = acc.shr(LRUN + LMLC + LOFC)
+    for _ in 0..nseq
+        if nb <= 30
+            acc = acc.bit_or(load32(sb, p).shl(nb))
+            p += 4
+            nb += 32
+        er := tab[sr]
+        sr = er.bit_and(4095) + acc.bit_and((1).shl(er.shr(12).bit_and(15)) - 1)
+        acc = acc.shr(er.shr(12).bit_and(15))
+        em := tab[sm]
+        sm = em.bit_and(4095) + acc.bit_and((1).shl(em.shr(12).bit_and(15)) - 1)
+        acc = acc.shr(em.shr(12).bit_and(15))
+        eo := tab[so]
+        so = eo.bit_and(4095) + acc.bit_and((1).shl(eo.shr(12).bit_and(15)) - 1)
+        acc = acc.shr(eo.shr(12).bit_and(15))
+        nb -= er.shr(12).bit_and(15) + em.shr(12).bit_and(15) + eo.shr(12).bit_and(15)
+        if nb <= 30
+            acc = acc.bit_or(load32(sb, p).shl(nb))
+            p += 4
+            nb += 32
+        ll := er.shr(21) + acc.bit_and((1).shl(er.shr(16).bit_and(31)) - 1)
+        acc = acc.shr(er.shr(16).bit_and(31))
+        ml := em.shr(21) + acc.bit_and((1).shl(em.shr(16).bit_and(31)) - 1)
+        acc = acc.shr(em.shr(16).bit_and(31))
+        nb -= er.shr(16).bit_and(31) + em.shr(16).bit_and(31)
+        if nb <= 30
+            acc = acc.bit_or(load32(sb, p).shl(nb))
+            p += 4
+            nb += 32
+        dist := eo.shr(21) + acc.bit_and((1).shl(eo.shr(16).bit_and(31)) - 1)
+        acc = acc.shr(eo.shr(16).bit_and(31))
+        nb -= eo.shr(16).bit_and(31)
+        seqs.push(ll + ml.shl(26) + dist.shl(35))
+        if p > slen + 8
+            return []
+    if sr != 0 or sm != TRUN or so != TRUN + TMLC or p * 8 - nb > slen * 8
+        return []
+    seqs
+
+## Runs the sequences: each copies its literal run, then its match; the rest of the literals end the block.
+fn run_seqs(lits List[u8], seqs List[int], n int) List[u8]
+    mut out := zeros3(n)
+    mut lp := 0
+    mut o := 0
+    nlit := lits.len()
+    for q in seqs
+        ll := q.bit_and(67108863)
+        ml := q.shr(26).bit_and(511)
+        dist := q.shr(35)
+        if lp + ll > nlit or o + ll + ml > n
+            return []
+        for k in 0..ll
+            out[o + k] = lits[lp + k]
+        lp += ll
+        o += ll
+        if dist > o
+            return []
+        at := o - dist
+        for k in 0..ml
+            out[o + k] = out[at + k]
+        o += ml
+    if o + nlit - lp != n
+        return []
+    for k in lp..nlit
+        out[o + k - lp] = lits[k]
+    out
+
+## `n` zero bytes, by doubling with `extend` (a word at a time).
+fn zeros3(n int) List[u8]
+    mut z := [(0).to_u8() for _ in 0..n.min(256)]
+    while z.len() < n
+        k := (n - z.len()).min(z.len())
+        z.extend(z[0..k])
+    z

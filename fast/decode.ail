@@ -26,6 +26,8 @@ fn rd(src List[u8], bp int, k int) int
 ## Decodes `n` bytes of a block made by `compress`; a damaged block, or one from another
 ## format version, gives an empty list (the caller checks the length and the CRC).
 pub fn decompress(src List[u8], n int) List[u8]
+    if src.len() >= 2 and src[0].to_int() == V3
+        return decompress3(src, n)
     if src.len() < 2 or src[0].to_int() != VERSION
         return []
     mut lcnt := [0 for _ in 0..NLIT]
