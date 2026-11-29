@@ -332,6 +332,14 @@ fn cm_kind(pl List[int]) int
 
 ## Applies (enc) or undoes the plan's filters, segment by segment.
 fn apply(blk List[u8], pl List[int], enc bool) List[u8]
+    if pl.len() == 2
+        # one segment: no pieces to cut and join
+        id := pl[1].bit_and(15)
+        if id == 3
+            return filt.delta(blk, pl[1].shr(4), enc)
+        if id == 4 or id == 5
+            return exe.filter_at(blk, id, enc, 0)
+        return blk
     mut out := List[u8]()
     mut lo := 0
     for j in 0..pl.len() / 2
