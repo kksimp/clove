@@ -883,16 +883,18 @@ fn step_state(s int, mut nr List[int], j int, at int, code int) int
 ## into cl/cd as (length, distance - 1) and returns how many. `cut` bounds the
 ## nodes visited. Positions are stored plus one so that 0 is "none".
 fn bhash(d List[u8], pos int) int
-    v := d[pos].to_int()
-        + d[pos + 1].to_int().shl(8)
-        + d[pos + 2].to_int().shl(16)
-        + d[pos + 3].to_int().shl(24)
-    (v * 789008181).shr(30).bit_and(BMASK)
+    # v3 < 2^24 and v4 < 2^32, so v * 789008181 < 2^62: the wrapping operations here
+    # never wrap. The 4-byte hash (BMASK) in the high bits, the 3-byte one in the low 16.
+    v3 := d[pos]
+        .to_int()
+        .wrapping_add(d[pos.wrapping_add(1)].to_int().shl(8))
+        .wrapping_add(d[pos.wrapping_add(2)].to_int().shl(16))
+    v4 := v3.wrapping_add(d[pos.wrapping_add(3)].to_int().shl(24))
+    h := v4.wrapping_mul(789008181).shr(30).bit_and(BMASK)
+    h.shl(16).bit_or(v3.wrapping_mul(789008181).shr(14).bit_and(65535))
 
-fn hash3(d List[u8], pos int) int
-    v := d[pos].to_int() + d[pos + 1].to_int().shl(8) + d[pos + 2].to_int().shl(16)
-    (v * 789008181).shr(14).bit_and(65535)
-
+## In bt_find and bt_insert positions are under 2^40, so 2 * c + 1, pos - c - 1 and
+## c + l (l <= limit <= MAXLEN) never wrap.
 fn bt_find(
     d List[u8],
     mut bhead List[u32],
@@ -904,49 +906,55 @@ fn bt_find(
     mut cl List[int],
     mut cd List[int],
 ) int
-    h := bhash(d, pos)
-    mut cur := bhead[h].to_int()
-    bhead[h] = (pos + 1).to_u32()
-    mut ptr0 := 2 * pos + 1
-    mut ptr1 := 2 * pos
+    hh := bhash(d, pos)
+    h := hh.shr(16)
+    k3 := hh.bit_and(65535)
+    me := pos.wrapping_add(1).to_u32()
+    mut cu := bhead[h]
+    bhead[h] = me
+    mut ptr0 := pos.wrapping_mul(2).wrapping_add(1)
+    mut ptr1 := pos.wrapping_mul(2)
     mut len0 := 0
     mut len1 := 0
     mut best := 1
     mut nc := 0
     # the nearest earlier 3 bytes, for the short matches the 4-byte tree can't see
-    k3 := hash3(d, pos)
-    c3 := h3[k3].to_int() - 1
-    h3[k3] = (pos + 1).to_u32()
-    if c3 >= 0 and d[c3] == d[pos] and d[c3 + 1] == d[pos + 1] and d[c3 + 2] == d[pos + 2]
+    c3 := h3[k3].to_int().wrapping_sub(1)
+    h3[k3] = me
+    if c3 >= 0
+        and d[c3] == d[pos]
+        and d[c3.wrapping_add(1)] == d[pos.wrapping_add(1)]
+        and d[c3.wrapping_add(2)] == d[pos.wrapping_add(2)]
         best = match_from(d, c3, pos, 3, limit)
         cl[0] = best
-        cd[0] = pos - c3 - 1
+        cd[0] = pos.wrapping_sub(c3).wrapping_sub(1)
         nc = 1
     mut left := cut
-    while cur > 0 and left > 0
-        c := cur - 1
-        left -= 1
+    while left > 0 and cu.to_int() > 0
+        c := cu.to_int().wrapping_sub(1)
+        left = left.wrapping_sub(1)
         l := match_from(d, c, pos, len0.min(len1), limit)
         if l > best
             best = l
             cl[nc] = l
-            cd[nc] = pos - c - 1
-            nc += 1
+            cd[nc] = pos.wrapping_sub(c).wrapping_sub(1)
+            nc = nc.wrapping_add(1)
         if l >= GOOD
             left = left.min(2)
+        c2 := c.wrapping_mul(2)
         if l >= limit
-            son[ptr1] = son[2 * c]
-            son[ptr0] = son[2 * c + 1]
+            son[ptr1] = son[c2]
+            son[ptr0] = son[c2.wrapping_add(1)]
             return nc
-        if d[c + l] < d[pos + l]
-            son[ptr1] = cur.to_u32()
-            ptr1 = 2 * c + 1
-            cur = son[ptr1].to_int()
+        if d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+            son[ptr1] = cu
+            ptr1 = c2.wrapping_add(1)
+            cu = son[ptr1]
             len1 = l
         else
-            son[ptr0] = cur.to_u32()
-            ptr0 = 2 * c
-            cur = son[ptr0].to_int()
+            son[ptr0] = cu
+            ptr0 = c2
+            cu = son[ptr0]
             len0 = l
     son[ptr0] = (0).to_u32()
     son[ptr1] = (0).to_u32()
@@ -963,34 +971,37 @@ fn bt_insert(
     limit int,
     cut int,
 )
-    h := bhash(d, pos)
-    mut cur := bhead[h].to_int()
-    bhead[h] = (pos + 1).to_u32()
-    h3[hash3(d, pos)] = (pos + 1).to_u32()
-    mut ptr0 := 2 * pos + 1
-    mut ptr1 := 2 * pos
+    hh := bhash(d, pos)
+    h := hh.shr(16)
+    me := pos.wrapping_add(1).to_u32()
+    mut cu := bhead[h]
+    bhead[h] = me
+    h3[hh.bit_and(65535)] = me
+    mut ptr0 := pos.wrapping_mul(2).wrapping_add(1)
+    mut ptr1 := pos.wrapping_mul(2)
     mut len0 := 0
     mut len1 := 0
     mut left := cut
-    while cur > 0 and left > 0
-        c := cur - 1
-        left -= 1
+    while left > 0 and cu.to_int() > 0
+        c := cu.to_int().wrapping_sub(1)
+        left = left.wrapping_sub(1)
         l := match_from(d, c, pos, len0.min(len1), limit)
         if l >= GOOD
             left = left.min(2)
+        c2 := c.wrapping_mul(2)
         if l >= limit
-            son[ptr1] = son[2 * c]
-            son[ptr0] = son[2 * c + 1]
+            son[ptr1] = son[c2]
+            son[ptr0] = son[c2.wrapping_add(1)]
             return
-        if d[c + l] < d[pos + l]
-            son[ptr1] = cur.to_u32()
-            ptr1 = 2 * c + 1
-            cur = son[ptr1].to_int()
+        if d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+            son[ptr1] = cu
+            ptr1 = c2.wrapping_add(1)
+            cu = son[ptr1]
             len1 = l
         else
-            son[ptr0] = cur.to_u32()
-            ptr0 = 2 * c
-            cur = son[ptr0].to_int()
+            son[ptr0] = cu
+            ptr0 = c2
+            cu = son[ptr0]
             len0 = l
     son[ptr0] = (0).to_u32()
     son[ptr1] = (0).to_u32()
