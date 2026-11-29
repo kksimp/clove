@@ -130,13 +130,72 @@ fn parse(d List[u8], depth int) Toks
     mut prev := [(0).to_u32() for _ in 0..n]
     mut toks := List[int]()
     mut dists := List[int]()
-    parse_into(d, w, mut head, mut prev, mut toks, mut dists, depth, hm)
+    if hm == HMASK
+        parse_into(d, w, mut head, mut prev, mut toks, mut dists, depth)
+    else
+        parse_into_small(d, w, mut head, mut prev, mut toks, mut dists, depth, hm)
     Toks(toks: toks, dists: dists, n: n)
 
 ## The parse loop over list parameters (their lengths and data stay in registers);
-## the tokens are pushed in order. `hm` masks the hash to the head table (HMASK, or less
-## for a small block; see find_small).
+## the tokens are pushed in order.
 fn parse_into(
+    d List[u8],
+    w List[u32],
+    mut head List[u32],
+    mut prev List[u32],
+    mut toks List[int],
+    mut dists List[int],
+    depth int,
+)
+    n := d.len()
+    last := n - MINLEN
+    mut misses := 0
+    mut pos := 0
+    while pos < n
+        f := find(w, head, prev, pos, n, depth)
+        l := f.bit_and(511)
+        if pos <= last
+            h := hash4(w[pos].to_int())
+            prev[pos] = head[h]
+            head[h] = (pos + 1).to_u32()
+        if l == 0
+            # incompressible stretches: after each 2^SKIP positions with no match, step one further
+            step := 1 + misses.shr(SKIP)
+            misses += 1
+            stop := (pos + step).min(n)
+            while pos < stop
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
+            continue
+        misses = 0
+        # lazy: a longer match one byte later wins
+        mut ml := l
+        mut md := f.shr(9)
+        if pos + 1 < n and l < 32
+            f2 := find(w, head, prev, pos + 1, n, depth)
+            if f2.bit_and(511) > l + 1
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
+                if pos <= last
+                    h := hash4(w[pos].to_int())
+                    prev[pos] = head[h]
+                    head[h] = (pos + 1).to_u32()
+                ml = f2.bit_and(511)
+                md = f2.shr(9)
+        toks.push(256 + ml - MINLEN)
+        dists.push(md)
+        end := (pos + ml).min(last + 1)
+        for p in pos + 1..end
+            h := hash4(w[p].to_int())
+            prev[p] = head[h]
+            head[h] = (p + 1).to_u32()
+        pos += ml
+
+## parse_into for a small block: the same loop with the hash masked by `hm` to a smaller
+## head table and find_small for find (kept apart so the 1 MB block loop pays nothing).
+fn parse_into_small(
     d List[u8],
     w List[u32],
     mut head List[u32],
@@ -151,15 +210,7 @@ fn parse_into(
     mut misses := 0
     mut pos := 0
     while pos < n
-        f := if hm == HMASK then find(w, head, prev, pos, n, depth) else find_small(
-            w,
-            head,
-            prev,
-            pos,
-            n,
-            depth,
-            hm,
-        )
+        f := find_small(w, head, prev, pos, n, depth, hm)
         l := f.bit_and(511)
         if pos <= last
             h := hash4(w[pos].to_int()).bit_and(hm)
@@ -180,15 +231,7 @@ fn parse_into(
         mut ml := l
         mut md := f.shr(9)
         if pos + 1 < n and l < 32
-            f2 := if hm == HMASK then find(w, head, prev, pos + 1, n, depth) else find_small(
-                w,
-                head,
-                prev,
-                pos + 1,
-                n,
-                depth,
-                hm,
-            )
+            f2 := find_small(w, head, prev, pos + 1, n, depth, hm)
             if f2.bit_and(511) > l + 1
                 toks.push(d[pos].to_int())
                 dists.push(0)
