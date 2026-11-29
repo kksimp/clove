@@ -214,10 +214,12 @@ struct Model
 ## A model for an `n`-byte block; `exe` is the block's executable filter (0 for data).
 fn new_model(n int, exe int) Model
     tbits := bits_for(n * 2, 12, TCAP)
-    mbits := bits_for(n, 10, 20)
     states := build_states()
     one_map := map_init(states)
     mut sm := List[int]()
+    # after `sm`, not next to the other calls: adjacent independent calls fork (conc.par.15),
+    # and a nested fork inside the block-level par for parks a pool worker
+    mbits := bits_for(n, 10, 20)
     for _ in 0..NORD
         sm.extend(one_map)
     mut m := Model(

@@ -153,9 +153,12 @@ fn etable(cnt List[int], cum List[int], l int) List[int]
 ## Bit shift an encoder state carries before the transition: l - floor(log2 count).
 fn shifts(cnt List[int], l int) List[int]
     mut lg := [0 for _ in 0..cnt.len()]
-    for s in 0..cnt.len()
+    # while: in order inside the block-level par for (one parallel level)
+    mut s := 0
+    while s < cnt.len()
         if cnt[s] > 0
             lg[s] = l - ilog2(cnt[s])
+        s += 1
     lg
 
 ## Encodes symbol s from state x: records the bits it emits, returns the new state.
@@ -303,20 +306,22 @@ pub fn compress(d List[u8], depth int) List[u8]
             fdist[dc] += 1
             syms.push(ls)
             dsyms.push(dc)
+    # No two independent table calls are adjacent, so none forks (conc.par.15): this
+    # runs inside the block-level par for, and a nested fork parks a pool worker.
     lcnt := norm(flit, LL)
-    dcnt := norm(fdist, LD)
     lcum := cumul(lcnt)
-    dcum := cumul(dcnt)
-    llg := shifts(lcnt, LL)
-    dlg := shifts(dcnt, LD)
     lst := etable(lcnt, lcum, LL)
+    mut xa0 := TL
+    llg := shifts(lcnt, LL)
+    mut xa1 := TL
+    dcnt := norm(fdist, LD)
+    dcum := cumul(dcnt)
     dst := etable(dcnt, dcum, LD)
+    mut xd := TD
+    dlg := shifts(dcnt, LD)
     # encode backwards: bits are recorded in encode order and written reversed
     mut ev := List[int]()
     mut ek := List[int]()
-    mut xa0 := TL
-    mut xa1 := TL
-    mut xd := TD
     k := syms.len()
     for j in 0..k
         i := k - 1 - j
@@ -329,12 +334,15 @@ pub fn compress(d List[u8], depth int) List[u8]
     mut head_out := List[u8]()
     head_out.push(VERSION.to_u8())
     mut hw := Bits(out: head_out, acc: 0, n: 0)
-    for i in 0..NLIT + NDIST
-        c := if i < NLIT then lcnt[i] else dcnt[i - NLIT]
+    # while: a for here splits its head onto the pool, nested in the block-level par for
+    mut ci := 0
+    while ci < NLIT + NDIST
+        c := if ci < NLIT then lcnt[ci] else dcnt[ci - NLIT]
         bl := bitlen(c)
         hw.put(bl, 4)
         if bl > 1
             hw.put(c - (1).shl(bl - 1), bl - 1)
+        ci += 1
     hw.finish()
     mut mw := Bits(out: List[u8](), acc: 0, n: 0)
     mw.put(xa0 - TL, LL)
