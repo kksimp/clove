@@ -13,7 +13,7 @@
 ##     clove.ail serve                                  MCP server on stdin and stdout: list, describe, read, grep
 ##     clove.ail bench FILE [-m fast|opt|max] [-b BLOCK_KB]      ratio and speed, with a round-trip check
 ##
-## Blocks are independent: they compress and decode on all cores (`par for`),
+## Blocks are independent: they compress and decode on all cores (`par for`; `-t N` caps the threads),
 ## and the index at the front of the archive finds any block with no scan.
 ## Format: README.md. Errors carry a rule ID (`clove.format`, `clove.usage`).
 
@@ -27,9 +27,14 @@ use probe
 use search
 
 MAGIC := b"CLV6"
-## Blocks per `par for`. The runtime runs a loop on the pool only when it has at least
-## twice as many iterations as cores (rt.par_worth), so this must exceed 2x any core count.
-BATCH := 64
+
+## Blocks per `par for` when packing: four per pool thread, so every thread gets work
+## and the chunks even out (conc.par.17), clamped to 8..64 (decoding: `decode_batch`).
+## A written `par for` whose body calls a function goes to the pool from two iterations
+## (conc.par.14). Fewer blocks in flight keep peak memory down; the bytes do not change.
+fn batch_blocks() int
+    (4 * task.threads()).max(8).min(64)
+
 BLOCK_FAST := 1048576
 BLOCK_MAX := 4194304
 MAX_BLOCK := 1073741824
@@ -59,6 +64,8 @@ USAGE := """
       describe [--json] ARCHIVE         files, kinds, line counts, engines, index size
       serve                             MCP server on stdin/stdout (tools clove_list, clove_describe, clove_read, clove_grep)
       bench FILE [-m fast|opt|max] [-b BLOCK_KB]   ratio, speed and round-trip check
+      -t N                              with any command: at most N threads (default every core,
+                                        or AIL_THREADS); the archive's bytes are the same for any N
     """
 
 error enum CloveError
@@ -155,6 +162,24 @@ fn code(src List[u8], engine int, kind int, odepth int, oskip int) List[u8]
         return lz.compress_tuned(src, odepth, oskip)
     lz.compress(src, 5)
 
+## Percent of the unfiltered size the delta-filtered sample must code under in the trial
+## for an lz engine to take the stride. Calibrated on the bench corpus: image blocks trial
+## at 84 to 97% (1 MB) and audio at 81 to 86%, while a font block that opt codes 17% bigger
+## filtered trials at 117% with lz level 1 (and at 88% with the fast engine, which is why
+## lz engines trial with lz).
+TRIAL_PCT := 98
+
+## True when the block's sample (filt.sample) codes smaller after the delta filter with
+## `stride`, by the margin TRIAL_PCT: with the fast engine for fast, with lz level 1 for
+## the lz engines (its greedy parse ranks the two like opt does). About an eighth of a
+## 1 MB block coded twice with a quick engine, against coding the block twice.
+fn delta_wins(blk List[u8], stride int, engine int) bool
+    s := filt.sample(blk)
+    f := filt.delta(s, stride, true)
+    a := if engine == 4 then fast.compress(s, 8).len() else lz.compress(s, 1).len()
+    b := if engine == 4 then fast.compress(f, 8).len() else lz.compress(f, 1).len()
+    b * 100 < a * TRIAL_PCT
+
 ## The payload of a delta-filtered block: descriptor byte, then the coded residual.
 fn described(stride int, c List[u8]) List[u8]
     mut out := [(3 + stride.shl(4)).to_u8()]
@@ -171,9 +196,10 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     mut crcs := [0 for _ in 0..nb]
     mut ents := [List[int]() for _ in 0..nb]
     mut filts := [0 for _ in 0..nb]
+    bt := batch_blocks()
     mut first := 0
     while first < nb
-        last := (first + BATCH).min(nb)
+        last := (first + bt).min(nb)
         par for i in first..last
             s := i * bsize
             e := (s + bsize).min(data.len())
@@ -188,19 +214,32 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
             ents[i] = search.entry(data, s, e)
             # A delta stride is kept only when the block codes smaller with it; sampled
             # data can look incompressible to the probe and still shrink after delta.
-            stride := if kind == 0 then filt.choose(blk, engine == 1) else 0
+            pick := if kind == 0 then filt.choose(blk, engine == 1) else 0
+            # lz engines: a quick trial on the sample settles the stride, so the block is
+            # coded once. cm codes both ways (its pick is rare, and only cm can tell).
+            stride := if pick > 0 and engine != 1 and not delta_wins(
+                blk,
+                pick,
+                engine,
+            ) then 0 else pick
             parts[i] = blk
-            if not probe.incompressible(blk)
-                src := if kind == 0 then blk else exe.filter(blk, kind, true)
-                c := code(src, engine, kind, odepth, oskip)
-                if c.len() < blk.len()
-                    parts[i] = c
-                    filts[i] = kind
-            if stride > 0
+            if stride > 0 and engine != 1
                 c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
-                if c2.len() + 1 < parts[i].len()
+                if c2.len() + 1 < blk.len()
                     parts[i] = described(stride, c2)
                     filts[i] = 3
+            else
+                if not probe.incompressible(blk)
+                    src := if kind == 0 then blk else exe.filter(blk, kind, true)
+                    c := code(src, engine, kind, odepth, oskip)
+                    if c.len() < blk.len()
+                        parts[i] = c
+                        filts[i] = kind
+                if stride > 0
+                    c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
+                    if c2.len() + 1 < parts[i].len()
+                        parts[i] = described(stride, c2)
+                        filts[i] = 3
         first = last
     clens := [q.len() for q in parts]
     engines := [
@@ -739,7 +778,7 @@ struct Writer
 
 ## Bytes in one batch: `add` packs when `buf` reaches it.
 fn Writer.batch(self) int
-    BATCH * self.bsize
+    batch_blocks() * self.bsize
 
 ## How many bytes the next piece may hold: up to the end of the current batch, so a
 ## batch never needs slicing out of `buf`.
@@ -866,7 +905,7 @@ fn cmd_add(
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
     # Copy the packed blocks after the header a batch at a time, so memory does not grow
     # with the archive.
-    step := BATCH * bsize
+    step := batch_blocks() * bsize
     tsize := fs.metadata(tmp)?.size
     mut at := 0
     while at < tsize
@@ -1197,7 +1236,7 @@ fn grep_batch(archive str, a Archive, gs List[int]) Decoded ! CloveError | fs.Io
         true,
     )
 
-## A batch of blocks to decode stops at BATCH blocks or at a gap this wide, so a sparse
+## A batch of blocks to decode stops at decode_batch() blocks or at a gap this wide, so a sparse
 ## set of candidates does not read the archive between them.
 GREP_GAP := 262144
 
@@ -1321,7 +1360,7 @@ fn grep_in(
                 while not have[top]
                     mut gs := [need[ni]]
                     ni += 1
-                    while ni < need.len() and gs.len() < BATCH
+                    while ni < need.len() and gs.len() < decode_batch()
                         prev := gs[gs.len() - 1]
                         if a.offs[need[ni]] - (a.offs[prev] + a.clens[prev]) > GREP_GAP
                             break
@@ -1677,6 +1716,7 @@ struct Opts
     only str
     skip List[str]
     words List[str]
+    threads int
 
 fn parse(args List[str]) Opts ! CloveError
     mut o := Opts(
@@ -1692,6 +1732,7 @@ fn parse(args List[str]) Opts ! CloveError
         only: "",
         skip: [],
         words: [],
+        threads: 0,
     )
     mut i := 0
     while i < args.len()
@@ -1712,6 +1753,12 @@ fn parse(args List[str]) Opts ! CloveError
                 o.engine = 3
             else
                 return Usage(text: "-m is fast, lz, opt or max")
+            i += 2
+        elif a == "-t"
+            n := word.to_int() else return Usage(text: "-t needs a number of threads")
+            if n < 1 or n > 64
+                return Usage(text: "-t is 1 to 64 threads")
+            o.threads = n
             i += 2
         elif a == "--json"
             o.json = true
@@ -1771,6 +1818,8 @@ fn main() !
         print(USAGE)
         return
     o := parse(args[1..])?
+    if o.threads > 0
+        task.set_threads(o.threads)
     w := o.words
     match args[0]
         "a" =>

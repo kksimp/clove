@@ -70,6 +70,18 @@ fn h4(d List[u8], pos int) int
         + d[pos + 3].to_int().shl(24)
     (v * 789008181).shr(32 - HBITS).bit_and((1).shl(HBITS) - 1)
 
+## The bytes `choose` looks at: up to eight 16 KB slices spread over the block, joined
+## (the whole block when it is at most 128 KB).
+pub fn sample(d List[u8]) List[u8]
+    n := d.len()
+    if n <= SLICE * SLICES
+        return d
+    mut out := List[u8]()
+    for s in 0..SLICES
+        lo := (n - SLICE) * s / (SLICES - 1)
+        out.extend(d[lo..lo + SLICE])
+    out
+
 ## Order-0 entropy of `counts` over `total` bytes, in bits, 16.16 fixed point.
 fn bits(t List[int], counts List[int], total int) int
     mut b := total * lg(t, total)
@@ -199,3 +211,11 @@ fn choose2(d List[u8]) int
     assert_eq(choose(d, false), 3)
     assert_eq(choose(d, true), 0)
     assert_eq(choose(ramps(200000, 3), true), 3)
+
+@test fn sample_is_the_slices()
+    assert_eq(sample(noise(1000, 1)).len(), 1000)
+    d := noise(1000000, 2)
+    sm := sample(d)
+    assert_eq(sm.len(), SLICE * SLICES)
+    assert_eq(sm[0..SLICE], d[0..SLICE])
+    assert_eq(sm[SLICE * 7..SLICE * 8], d[1000000 - SLICE..1000000])
