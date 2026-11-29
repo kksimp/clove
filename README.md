@@ -22,6 +22,27 @@ Blocks compress and decode on every core. `-t N` with any command caps the
 threads at N (1 to 64; `AIL_THREADS=N` does the same); the archive's bytes do not
 depend on it.
 
+## Levels
+
+`-1` to `-9` pick an engine, a block size and a search depth (`ladder` in clove.ail); `-b`
+still overrides the block. On the 15-file Linux bench corpus (`tools/corpus-linux.sh`, 191 MB),
+4 cores, 2026-11-29, each level is no bigger than the one below it:
+
+| level | engine, block, depth | bytes | CPU s | wall s |
+|---|---|---:|---:|---:|
+| -1 | fast, 1 MB, 4 | 63,922,351 | 10.0 | 3.6 |
+| -2 | fast, 1 MB, 8 (`-m fast`, the default) | 63,193,818 | 10.3 | 3.6 |
+| -3 | fast, 1 MB, 16 | 62,694,458 | 11.9 | 4.2 |
+| -4 | lz, 1 MB (`-m lz`) | 58,008,492 | 23.8 | 7.5 |
+| -5 | opt, 1 MB, 8 | 54,235,106 | 71.9 | 21.0 |
+| -6 | opt, 4 MB, 16 | 52,338,536 | 91.0 | 31.6 |
+| -7 | opt, 4 MB, 32 (`-m opt`) | 52,224,267 | 95.3 | 32.8 |
+| -8 | max, 4 MB (`-m max`) | 46,725,388 | 312.0 | 105.4 |
+| -9 | max, 16 MB | 46,257,839 | 305.2 | 307.7 |
+
+-9 costs about the same CPU as -8 but uses fewer cores on inputs under 64 MB (one 16 MB
+block per core), so its wall time is about three times longer here.
+
 ## Archive format (`CLV6`)
 
 Fixed-width integers are little-endian; `varint` is unsigned LEB128 (at most 8 bytes).
