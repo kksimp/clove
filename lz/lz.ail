@@ -6,7 +6,8 @@
 
 MINLEN := 4
 MAXLEN := 273
-HSIZE := 262144
+HSIZE := 1048576
+HMASK := 1048575
 BMASK := 1048575
 TOP := 16777216
 
@@ -176,7 +177,7 @@ fn hash4(d List[u8], pos int) int
         + d[pos + 1].to_int().shl(8)
         + d[pos + 2].to_int().shl(16)
         + d[pos + 3].to_int().shl(24)
-    (v * 789008181).shr(20).bit_and(262143)
+    (v * 789008181).shr(20).bit_and(HMASK)
 
 fn ins(mut head List[u32], mut prev List[u32], d List[u8], pos int, n int)
     if pos + MINLEN <= n
@@ -258,11 +259,16 @@ pub fn compress(d List[u8], level int) List[u8]
     mut have := false
     mut l1 := 0
     mut d1 := 0
+    mut miss := 0
     while pos < n
         if not have
-            t := find(d, prev, head, pos, n, depth)
-            l1 = t.bit_and(511)
-            d1 = t.shr(9)
+            # after a long run of literals, search every 2nd and then every 4th position
+            if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
+                t := find(d, prev, head, pos, n, depth)
+                l1 = t.bit_and(511)
+                d1 = t.shr(9)
+            else
+                l1 = 0
         have = false
         ps := pos.bit_and(3)
         limit := MAXLEN.min(n - pos)
@@ -296,6 +302,7 @@ pub fn compress(d List[u8], level int) List[u8]
                 ins(mut head, mut prev, d, pos + k, n)
             pos += rl
             state = after_rep(state)
+            miss = 0
             continue
         if l1 >= MINLEN
             if lazy and l1 < 32 and pos + 1 < n
@@ -314,6 +321,7 @@ pub fn compress(d List[u8], level int) List[u8]
                 pos += l1
                 rep_push(mut reps, d1)
                 state = after_match(state)
+                miss = 0
                 continue
         mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
         if mb == d[pos].to_int()
@@ -323,12 +331,14 @@ pub fn compress(d List[u8], level int) List[u8]
             e.bit(IS_LONG + state * 4 + ps, 0)
             pos += 1
             state = after_short(state)
+            miss = 0
             continue
         e.bit(IS_MATCH + state * 4 + ps, 0)
         prevb := if pos > 0 then d[pos - 1].to_int() else 0
         e.lit(prevb, d[pos].to_int(), mb, state >= 7)
         pos += 1
         state = after_lit(state)
+        miss += 1
     for _ in 0..5
         e.shift_low()
     e.out
