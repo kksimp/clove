@@ -41,29 +41,33 @@ pub fn crc32(d List[u8]) int
     if d.len() < SMALL then crc32_small(d) else crc32_big(d)
 
 ## Eight bytes a step by the eight tables.
+## `wrapping_*` marks arithmetic that can't overflow: the same values as `+ - *` without an
+## overflow test per operation. Here every operand is below 2^32 (bytes shifted by at most
+## 24, a 32-bit CRC, table offsets under 2048) and i stays at most n.
 fn crc32_big(d List[u8]) int
     t := tables()
     n := d.len()
     mut c := 4294967295
     mut i := 0
-    while i + 8 <= n
-        lo := c.bit_xor(d[i].to_int() + d[i + 1].to_int().shl(8) + d[i + 2].to_int().shl(16) + d[i + 3].to_int().shl(24))
-        hi := d[i + 4].to_int()
-            + d[i + 5].to_int().shl(8)
-            + d[i + 6].to_int().shl(16)
-            + d[i + 7].to_int().shl(24)
-        c = t[1792 + lo.bit_and(255)]
-            .bit_xor(t[1536 + lo.shr(8).bit_and(255)])
-            .bit_xor(t[1280 + lo.shr(16).bit_and(255)])
-            .bit_xor(t[1024 + lo.shr(24)])
-            .bit_xor(t[768 + hi.bit_and(255)])
-            .bit_xor(t[512 + hi.shr(8).bit_and(255)])
-            .bit_xor(t[256 + hi.shr(16).bit_and(255)])
+    while i.wrapping_add(8) <= n
+        lo := c.bit_xor(d[i].to_int().wrapping_add(d[i.wrapping_add(1)].to_int().shl(8)).wrapping_add(d[i.wrapping_add(2)].to_int().shl(16)).wrapping_add(d[i.wrapping_add(3)].to_int().shl(24)))
+        hi := d[i.wrapping_add(4)]
+            .to_int()
+            .wrapping_add(d[i.wrapping_add(5)].to_int().shl(8))
+            .wrapping_add(d[i.wrapping_add(6)].to_int().shl(16))
+            .wrapping_add(d[i.wrapping_add(7)].to_int().shl(24))
+        c = t[lo.bit_and(255).wrapping_add(1792)]
+            .bit_xor(t[lo.shr(8).bit_and(255).wrapping_add(1536)])
+            .bit_xor(t[lo.shr(16).bit_and(255).wrapping_add(1280)])
+            .bit_xor(t[lo.shr(24).wrapping_add(1024)])
+            .bit_xor(t[hi.bit_and(255).wrapping_add(768)])
+            .bit_xor(t[hi.shr(8).bit_and(255).wrapping_add(512)])
+            .bit_xor(t[hi.shr(16).bit_and(255).wrapping_add(256)])
             .bit_xor(t[hi.shr(24)])
-        i += 8
+        i = i.wrapping_add(8)
     while i < n
         c = t[c.bit_xor(d[i].to_int()).bit_and(255)].bit_xor(c.shr(8))
-        i += 1
+        i = i.wrapping_add(1)
     c.bit_xor(4294967295)
 
 fn crc32_small(d List[u8]) int
@@ -72,7 +76,7 @@ fn crc32_small(d List[u8]) int
     mut i := 0
     while i < d.len()
         c = t[c.bit_xor(d[i].to_int()).bit_and(255)].bit_xor(c.shr(8))
-        i += 1
+        i = i.wrapping_add(1)
     c.bit_xor(4294967295)
 
 @test fn matches_the_check_value_and_std()
