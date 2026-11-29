@@ -39,7 +39,8 @@ index: packed with the codec; unpacked, one column after another:
        per entry: varint bytes shared with the previous entry's name
        per entry: varint length of the rest of the name
        the rest of every name, joined (names are UTF-8, relative, no "..", at most 64 KB)
-       per entry: u8 kind (0 file, 1 directory, 2 link, 3 duplicate file)
+       per entry: u8 kind (0 file, 1 directory, 2 link, 3 duplicate file; plus 4 when the
+                  file's bytes hold a NUL byte, on kinds 0 and 3 only)
        per duplicate: varint how many entries back its file is (an earlier kind 0 entry
                       with bytes of its own; the duplicate adds nothing to the stream)
        per entry: varint size (0 for a duplicate: its file's);  per entry: varint mode
@@ -58,7 +59,9 @@ CLV7 (from CLV6): whole-file dedup, a smaller head, no trailer on archives of on
 none, engine bit 7, and fast blocks of version 4. At `a`, files that share a size with another
 file are keyed by a hash of their first block and compared byte for byte (never by hash alone);
 a file equal to an earlier one becomes a duplicate entry. `x` copies it from its file, and `l`,
-`read`, `grep` and `describe` treat it as a whole file (`l` shows packed 0). A block shorter than
+`read`, `grep` and `describe` treat it as a whole file (`l` shows packed 0). Each file also
+records whether its own bytes hold a NUL byte (`describe --json` shows it as `nul`), so a text
+file is known as text even when it shares a block with a binary one. A block shorter than
 64 KB (a small input, or a stream's last block) is packed with fast, opt and cm, and keeps the
 smallest. The archive of an empty file is about 27 bytes plus its name.
 

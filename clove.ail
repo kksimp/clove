@@ -81,7 +81,8 @@ error enum CloveError
 ## stream between the start of the file's first block and `off`; `nls` the newlines
 ## in the file; both let `grep` and `describe` number lines without decoding more.
 ## `dup` is -1, or the position of an earlier file with the same bytes: the entry adds
-## nothing to the stream, and `off`, `size`, `nl0` and `nls` are that file's.
+## nothing to the stream, and `off`, `size`, `nl0` and `nls` are that file's. `nul`: the
+## file's bytes hold a NUL byte (binary).
 struct FileEnt
     name str
     kind int
@@ -92,6 +93,7 @@ struct FileEnt
     nl0 int
     nls int
     dup int
+    nul bool
 
 struct Archive
     bsize int
@@ -449,7 +451,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
     p += n
     mut ndup := 0
     for k in kinds
-        if k == 3
+        if k.bit_and(3) == 3
             ndup += 1
     dists := column(r, mut p, ndup)?
     sizes := column(r, mut p, n)?
@@ -463,10 +465,14 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
     mut di := 0
     for i in 0..n
         name := names[i]
-        kind := kinds[i]
+        # Bit 2 of the kind byte: the file's bytes hold a NUL (files and duplicates only).
+        kind := kinds[i].bit_and(3)
         size := sizes[i]
         mtime += unzz(mdeltas[i])
-        if kind > 3 or (kind != 0 and kind != 2 and size != 0) or size > total - off
+        if kinds[i] > 7
+            or (kinds[i] > 3 and kind != 0 and kind != 3)
+            or (kind != 0 and kind != 2 and size != 0)
+            or size > total - off
             return Bad(why: "{name}: kind {kind} with {size} bytes at {off} of {total}")
         if mtime > MAX_MTIME or mtime < -MAX_MTIME
             return Bad(why: "{name}: modified time {mtime} is out of range")
@@ -487,6 +493,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
                 nl0: o.nl0,
                 nls: o.nls,
                 dup: j,
+                nul: o.nul,
             ))
             continue
         files.push(FileEnt(
@@ -499,6 +506,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
             nl0: nl0s[i],
             nls: nlss[i],
             dup: -1,
+            nul: kinds[i].bit_and(4) != 0,
         ))
         off += size
     if off != total
@@ -548,7 +556,8 @@ fn end_block(f FileEnt, bsize int) int
 
 ## The index body before packing, one column after another (alike values sit together,
 ## so it packs well): the names front-coded against the previous entry (shared-prefix
-## lengths, suffix lengths, suffix bytes), kinds (3: a duplicate), for each duplicate how
+## lengths, suffix lengths, suffix bytes), kinds (3: a duplicate; plus 4 when the file holds
+## a NUL byte), for each duplicate how
 ## many entries back its file is, sizes, modes, modified-time deltas (zigzag), nl0, nls
 ## (a duplicate's size, nl0 and nls are 0: they are its file's); then the blocks' packed
 ## lengths, CRCs and engines. Offsets are the running sum of the packed lengths.
@@ -575,7 +584,7 @@ fn index_raw(files List[FileEnt], clens List[int], crcs List[int], engines List[
         uv(mut h, v)
     h.extend(suffix)
     for f in files
-        h.push(if f.dup >= 0 then 3 else f.kind)
+        h.push((if f.dup >= 0 then 3 else f.kind) + (if f.nul then 4 else 0))
     for i in 0..files.len()
         if files[i].dup >= 0
             uv(mut h, i - files[i].dup)
@@ -761,6 +770,7 @@ struct Writer
     flushed int
     kinds List[int]
     nl_run int
+    nul bool
     clens List[int]
     crcs List[int]
     engines List[int]
@@ -801,7 +811,8 @@ fn Writer.flush(mut self, last bool) ! fs.IoError
     self.buf = self.buf[n..self.buf.len()]
     self.pack_out(data)?
 
-## Appends one piece of a file whose executable kind is `kind`; returns its newlines.
+## Appends one piece of a file whose executable kind is `kind`; returns its newlines, and
+## sets `nul` when the piece holds a NUL byte.
 fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
     # Walk the piece one block-aligned run at a time: a run that starts a block pushes
     # that block's kind and restarts the block's newline count.
@@ -815,9 +826,14 @@ fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
             self.nl_run = 0
         stop := (i + self.bsize - at).min(n)
         mut c := 0
+        mut z := false
         for j in i..stop
             if piece[j] == 10
                 c += 1
+            elif piece[j] == 0
+                z = true
+        if z
+            self.nul = true
         nl += c
         self.nl_run += c
         i = stop
@@ -850,6 +866,7 @@ fn cmd_add(
         flushed: 0,
         kinds: [],
         nl_run: 0,
+        nul: false,
         clens: [],
         crcs: [],
         engines: [],
@@ -878,6 +895,7 @@ fn cmd_add(
             nl0: nl0,
             nls: 0,
             dup: -1,
+            nul: false,
         )
         mut pre := b""
         if it.kind == 0 and it.size > 0 and (nsize.get(it.size) else 0) > 1
@@ -889,6 +907,7 @@ fn cmd_add(
                     f.off = ents[j].off
                     f.nl0 = ents[j].nl0
                     f.nls = ents[j].nls
+                    f.nul = ents[j].nul
                     break
             if f.dup < 0
                 groups.push(key, ents.len())
@@ -899,6 +918,7 @@ fn cmd_add(
         elif it.kind == 0
             mut done := 0
             mut kind := 0
+            w.nul = false
             while done < it.size
                 # A whole batch when one is left and the writer is empty (it goes to `pack`
                 # with no copy); else a block at most, never past the end of the batch.
@@ -922,6 +942,7 @@ fn cmd_add(
                     kind = exe.detect(if head.len() > bsize then head[0..bsize] else head)
                 f.nls += w.add(piece, kind)?
                 done += piece.len()
+            f.nul = w.nul
             print("{it.path}  {it.size}")
         ents.push(f)
     w.flush(true)?
@@ -1578,7 +1599,7 @@ fn describe_json(archive str, a Archive, ix search.Index, mut out Sink)
         c := packed_of(a, f)
         size += f.size
         packed += c
-        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
+        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"nul\": {f.nul}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
     mut index_bytes := 0
     if ix.ok
         for k in ix.ks
@@ -2120,6 +2141,7 @@ fn same_file(a str, b str) bool ! fs.IoError
             nl0: i,
             nls: i * 7,
             dup: -1,
+            nul: i % 2 == 1,
         ))
     for rep in [1, 40]
         mut fs2 := List[FileEnt]()
@@ -2146,6 +2168,7 @@ fn same_file(a str, b str) bool ! fs.IoError
             assert_eq(a.files[i].mtime, fs2[i].mtime)
             assert_eq(a.files[i].nl0, fs2[i].nl0)
             assert_eq(a.files[i].nls, fs2[i].nls)
+            assert_eq(a.files[i].nul, fs2[i].nul)
         assert_eq(a.clens, cl)
         assert_eq(a.crcs, cr)
         assert_eq(a.engines, en)
@@ -2285,6 +2308,10 @@ fn same_file(a str, b str) bool ! fs.IoError
             assert(f.name.ends_with("/b/x.txt") or f.name.ends_with("/b/big.bin"))
             assert_eq(o.size, f.size)
             assert_eq(packed_of(a, f), 0)
+        if f.name.ends_with("big.bin")
+            assert_eq(f.nul, big.to_list().contains((0).to_u8()))
+        if f.name.ends_with(".txt")
+            assert(not f.nul)
     assert_eq(dups, 2)
     assert_eq(a.total, text.to_bytes().len() * 2 - 1 + 20000)
     cmd_test(arc, false)?
@@ -2339,6 +2366,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         nl0: 0,
         nls: 0,
         dup: -1,
+        nul: false,
     ))
     files.push(FileEnt(
         name: "e",
@@ -2350,6 +2378,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         nl0: 0,
         nls: 0,
         dup: -1,
+        nul: false,
     ))
     files.push(FileEnt(
         name: "f",
@@ -2361,6 +2390,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         nl0: 0,
         nls: 0,
         dup: -1,
+        nul: false,
     ))
     for target in [0, 1, 2]
         mut fs2 := files
@@ -2374,9 +2404,15 @@ fn same_file(a str, b str) bool ! fs.IoError
             nl0: 0,
             nls: 0,
             dup: target,
+            nul: false,
         ))
         h := header_bytes(4096, 10, fs2, [10], [0], [0])
         got := parse_archive(h, "mem") else continue
         assert_eq(target, 2)
         assert_eq(got.files[3].dup, 2)
         assert_eq(got.files[3].size, 10)
+    # The NUL bit is only for files: on a directory it is damage.
+    mut bad := files
+    bad[0].nul = true
+    nodir := parse_archive(header_bytes(4096, 10, bad, [10], [0], [0]), "mem") else return
+    assert_eq(nodir.files.len(), -1)
