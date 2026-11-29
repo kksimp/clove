@@ -43,7 +43,7 @@ fn len_table() List[int]
 
 ## Distance slots, packed slot + extra count * 64 + base * 2048: entry d for d <= 1024, else
 ## entry 1025 + (d - 1) / 256 (above 512 a slot covers whole 256-blocks of d - 1).
-fn dist_table() List[int]
+fn enc_dist_table() List[int]
     mut dt := [0]
     for d in 1..1025
         c := dist_code(d)
@@ -78,7 +78,7 @@ fn encode(tk Toks) List[u8]
     dists := tk.dists
     k := toks.len()
     lt := len_table()
-    dt := dist_table()
+    dt := enc_dist_table()
     # pass 1: symbols, frequencies and the forward extra-bits stream. ps[i] is the
     # literal/length symbol, plus (slot + 1) * 512 for a match.
     mut flit := [0 for _ in 0..NLIT]

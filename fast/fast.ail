@@ -136,7 +136,7 @@ pub fn compress(d List[u8], depth int) List[u8]
     for v in 0..MAXLEN - MINLEN + 1
         c := len_code(v)
         assert_eq(lt[v], 257 + c + len_extra(c).shl(9) + (v - len_base(c)).shl(13))
-    dt := dist_table()
+    dt := enc_dist_table()
     mut d := 1
     while d <= WINDOW
         c := dist_code(d)
