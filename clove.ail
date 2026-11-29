@@ -88,7 +88,7 @@ struct Archive
     engines List[int]
 
 struct Packed
-    data bytes
+    parts List[List[u8]]
     clens List[int]
     crcs List[int]
     engines List[int]
@@ -147,7 +147,6 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     mut parts := [List[u8]() for _ in 0..nb]
     mut crcs := [0 for _ in 0..nb]
     mut ents := [List[int]() for _ in 0..nb]
-    mut all := b""
     mut first := 0
     while first < nb
         last := (first + BATCH).min(nb)
@@ -173,8 +172,6 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
                 else
                     c = lz.compress(src, 5)
                 parts[i] = if c.len() < blk.len() then c else blk
-        for i in first..last
-            all = all + bytes.from_list(parts[i])
         first = last
     clens := [q.len() for q in parts]
     engines := [
@@ -184,7 +181,7 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     mut index := List[int]()
     for e in ents
         index.extend(e)
-    Packed(data: all, clens: clens, crcs: crcs, engines: engines, index: index)
+    Packed(parts: parts, clens: clens, crcs: crcs, engines: engines, index: index)
 
 ## Decodes blocks `first..last` (positions in the arrays) on all cores; `data` holds
 ## the archive bytes from archive offset `base`. The result has one entry per block of
@@ -520,8 +517,9 @@ fn collect(paths List[str], skip List[str]) List[Item] ! CloveError | fs.IoError
     out.extend(files.sorted(by: |f| (path.ext(f.name), f.name)))
     out
 
-## Builds the stream: files are read in block-sized pieces and packed a batch of
-## blocks at a time, so memory stays at one batch whatever the input size.
+## Builds the stream: files are read in pieces that never cross a batch boundary (a
+## whole batch at once when one is left) and packed a batch of blocks at a time, so
+## memory stays at one batch whatever the input size.
 struct Writer
     tmp str
     bsize int
@@ -536,38 +534,69 @@ struct Writer
     engines List[int]
     index List[int]
 
+## Bytes in one batch: `add` packs when `buf` reaches it.
+fn Writer.batch(self) int
+    BATCH * self.bsize
+
+## How many bytes the next piece may hold: up to the end of the current batch, so a
+## batch never needs slicing out of `buf`.
+fn Writer.room(self) int
+    self.batch() - self.buf.len()
+
+## Packs `data` (the next bytes of the stream, whole blocks unless it is the end) and
+## appends the packed blocks to the temporary file one by one.
+fn Writer.pack_out(mut self, data bytes) ! fs.IoError
+    nb := nblocks(data.len(), self.bsize)
+    p := pack(data, self.bsize, self.engine, self.kinds[0..nb])
+    for q in p.parts
+        fs.append_bytes(self.tmp, bytes.from_list(q))?
+    self.clens.extend(p.clens)
+    self.crcs.extend(p.crcs)
+    self.engines.extend(p.engines)
+    self.index.extend(p.index)
+    self.kinds = self.kinds[nb..self.kinds.len()]
+    self.flushed += data.len()
+
 ## Packs the whole blocks in `buf` (all of it when `last`).
 fn Writer.flush(mut self, last bool) ! fs.IoError
     whole := self.buf.len() / self.bsize * self.bsize
     n := if last then self.buf.len() else whole
     if n == 0
         return
-    data := bytes.from_list(self.buf[0..n])
-    nb := nblocks(n, self.bsize)
-    p := pack(data, self.bsize, self.engine, self.kinds[0..nb])
-    fs.append_bytes(self.tmp, p.data)?
-    self.clens.extend(p.clens)
-    self.crcs.extend(p.crcs)
-    self.engines.extend(p.engines)
-    self.index.extend(p.index)
+    whole_buf := n == self.buf.len()
+    data := if whole_buf then bytes.from_list(self.buf) else bytes.from_list(self.buf[0..n])
+    # Drop the buffer before packing: the batch lives on in `data`.
     self.buf = self.buf[n..self.buf.len()]
-    self.kinds = self.kinds[nb..self.kinds.len()]
-    self.flushed += n
+    self.pack_out(data)?
 
 ## Appends one piece of a file whose executable kind is `kind`; returns its newlines.
 fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
+    # Walk the piece one block-aligned run at a time: a run that starts a block pushes
+    # that block's kind and restarts the block's newline count.
+    n := piece.len()
     mut nl := 0
-    for i in 0..piece.len()
-        if (self.pos + i) % self.bsize == 0
+    mut i := 0
+    while i < n
+        at := (self.pos + i) % self.bsize
+        if at == 0
             self.kinds.push(kind)
             self.nl_run = 0
-        if piece[i] == 10
-            nl += 1
-            self.nl_run += 1
-    self.buf.extend(piece.to_list())
+        stop := (i + self.bsize - at).min(n)
+        mut c := 0
+        for j in i..stop
+            if piece[j] == 10
+                c += 1
+        nl += c
+        self.nl_run += c
+        i = stop
     self.pos += piece.len()
-    if self.buf.len() >= BATCH * self.bsize
-        self.flush(false)?
+    if self.buf.len() == 0 and piece.len() == self.batch()
+        # A whole batch read in one piece is packed as it is, with no copy into `buf`.
+        self.pack_out(piece)?
+    else
+        self.buf.extend(piece.to_list())
+        if self.buf.len() >= self.batch()
+            self.flush(false)?
     nl
 
 fn cmd_add(
@@ -611,18 +640,36 @@ fn cmd_add(
             mut done := 0
             mut kind := 0
             while done < it.size
-                piece := fs.read_range(it.path, done, bsize)?
+                # A whole batch when one is left and the writer is empty (it goes to `pack`
+                # with no copy); else a block at most, never past the end of the batch.
+                whole := w.buf.len() == 0 and it.size - done >= w.batch()
+                want := if whole then w.batch() else bsize.min(w.room())
+                piece := fs.read_range(it.path, done, want)?
                 if piece.len() == 0
                     return Usage(text: "{it.path} shrank while being read")
                 if done == 0
-                    kind = exe.detect(piece)
+                    # The kind comes from the file's first block, whatever the piece size.
+                    mut head := piece
+                    if piece.len() < bsize.min(it.size)
+                        head = fs.read_range(it.path, 0, bsize)?
+                    kind = exe.detect(if head.len() > bsize then head[0..bsize] else head)
                 f.nls += w.add(piece, kind)?
                 done += piece.len()
             print("{it.path}  {it.size}")
         ents.push(f)
     w.flush(true)?
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
-    fs.append_bytes(archive, fs.read_bytes(tmp)?)?
+    # Copy the packed blocks after the header a batch at a time, so memory does not grow
+    # with the archive.
+    step := BATCH * bsize
+    tsize := fs.metadata(tmp)?.size
+    mut at := 0
+    while at < tsize
+        chunk := fs.read_range(tmp, at, step.min(tsize - at))?
+        if chunk.len() == 0
+            return Usage(text: "{tmp} shrank while being copied")
+        fs.append_bytes(archive, chunk)?
+        at += chunk.len()
     fs.append_bytes(archive, to_bytes(search.trailer(w.index)))?
     fs.remove(tmp)?
     print("{ents.len()} entries, {w.pos} -> {fs.metadata(archive)?.size} bytes")
@@ -658,14 +705,22 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
     for f in a.files
         if not safe(f.name)
             return Bad(why: "unsafe name {f.name}")
+    # Each directory is made once: `make_dir` tries every parent of its path, so calling
+    # it for each file's parent cost several system calls per file.
+    mut made := Set[str]()
     for f in a.files
         dest := dest_of(dir, f.name)
         if f.kind == 1
-            fs.make_dir(dest)?
+            if not made.contains(dest)
+                fs.make_dir(dest)?
+                made.add(dest)
         else
             parts := dest.split("/")
             if parts.len() > 1
-                fs.make_dir(parts[0..parts.len() - 1].join("/"))?
+                parent := parts[0..parts.len() - 1].join("/")
+                if not made.contains(parent)
+                    fs.make_dir(parent)?
+                    made.add(parent)
             if f.size == 0
                 fs.write_bytes(dest, b"")?
     mut fi := 0
@@ -1323,6 +1378,10 @@ fn cmd_bench(path str, bsize int, engine int) ! CloveError | fs.IoError
     kind := exe.detect(data)
     t0 := time.now_ms()
     p := pack(data, bsize, engine, [kind for _ in 0..nb])
+    mut all := List[u8]()
+    for q in p.parts
+        all.extend(q)
+    packed := bytes.from_list(all)
     t1 := time.now_ms()
     mut offs := List[int]()
     mut o := 0
@@ -1333,14 +1392,14 @@ fn cmd_bench(path str, bsize int, engine int) ! CloveError | fs.IoError
     mut first := 0
     while first < nb
         last := (first + decode_batch()).min(nb)
-        out := decode(p.data, 0, offs, p.clens, p.engines, p.crcs, rl, first, last, false)
+        out := decode(packed, 0, offs, p.clens, p.engines, p.crcs, rl, first, last, false)
         for i in first..last
             if out.ok[i - first] == 0
                 return Bad(why: "block {i} is damaged")
         first = last
     t2 := time.now_ms()
-    ratio := data.len().to_float() / p.data.len().max(1).to_float()
-    print("{path}: {data.len()} -> {p.data.len()} bytes, ratio {ratio:.3}")
+    ratio := data.len().to_float() / packed.len().max(1).to_float()
+    print("{path}: {data.len()} -> {packed.len()} bytes, ratio {ratio:.3}")
     print("compress   {t1 - t0} ms  {mb_per_s(data.len(), t1 - t0)} MB/s")
     print("decompress {t2 - t1} ms  {mb_per_s(data.len(), t2 - t1)} MB/s")
     print("verified: every block decoded and matched its CRC")
