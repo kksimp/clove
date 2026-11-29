@@ -39,9 +39,19 @@ index: packed with the codec; unpacked, one column after another:
        per entry: varint modified ms minus the previous entry's (zigzag: 2d, or -2d-1 when negative)
        per entry: varint newlines before the entry in its first block;  per entry: varint newlines in it
        per block: varint packed length;  per block: u32 CRC32 of the raw block
-       per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits executable filter (0 none, 1 x86-64, 2 ARM64)
-data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it
+       per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits filter
+       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved
+data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it;
+       a block with filter 3 starts with a descriptor byte: low 4 bits the filter (1 x86-64,
+       2 ARM64, 3 delta), high 4 bits the delta stride
 ```
+
+Filters run before the codec and are undone after it. The executable filters turn relative call
+targets into absolute ones; the filter is chosen from the block's content (calls whose target
+repeats), so data sections inside programs stay unfiltered and code inside tars is filtered (max
+keeps the file header's filter where there is one). The delta filter stores each byte as its
+difference from the byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or
+8) comes from the order-0 entropy of a sample, and the block keeps it only when it codes smaller.
 
 Columns put alike values together, so the index packs well: 20,000 tiny JSON files make an index
 of 0.97 MB in CLV5 and 22 KB in CLV6. The index is packed with the fast engine, or with lz when
