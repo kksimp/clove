@@ -24,5 +24,7 @@ for f in $(grep -l '^@test' $files); do
   case "$(echo "$out" | tail -1)" in *skipped*) red "$ail test $f: skipped tests" ;; esac
 done
 for f in $(git ls-files '*.sh'); do bash -n "$f" || red "bash -n $f"; done
+# grep, describe, read and serve against grep(1) and the files (about 10 s with the build)
+AIL="$ail_dir" bash tools/smoke-search.sh >/dev/null 2>&1 || red "tools/smoke-search.sh (run it to see the failures)"
 [ $fails = 0 ] && echo "CHECK GREEN" || echo "CHECK RED ($fails)"
 [ $fails = 0 ]
