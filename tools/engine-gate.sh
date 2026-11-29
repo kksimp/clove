@@ -27,7 +27,7 @@ build() { # tree out
   local p="$tmp/pkg-$2"
   mkdir -p "$p"
   for m in lz fast crc; do cp -R "$1/$m" "$p/$m"; done
-  cp tools/enginebench/enginebench.ail "$p/"
+  cp "$1/tools/enginebench/enginebench.ail" "$p/"  # each tree its own driver: a new mode is not in the base
   (cd "$p" && "$ail_dir/ail" build --no-cache enginebench.ail -o "$tmp/$2" >"$tmp/$2.log" 2>&1) || { cat "$tmp/$2.log"; echo "ENGINE GATE RED (build $2)"; exit 1; }
 }
 build "$tmp/base" eb-base

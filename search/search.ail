@@ -91,14 +91,19 @@ pub fn entry(data bytes, s int, e int) List[int]
         while lo < stop
             hi := (lo + CHUNK).min(stop)
             mut acc := 0
-            for i in lo..hi
-                v := tab[data[i + 2].to_int()]
-                acc += v
+            # `wrapping_*` marks arithmetic that can't overflow (the same values as `+ - *`
+            # without an overflow test each): i + 2 < n, v < 2^41, acc < CHUNK * 2^41 = 2^55,
+            # t < 2^24 so t.shl(8) + v < 2^42 and t * 2654435761 < 2^56.
+            mut i := lo
+            while i < hi
+                v := tab[data[i.wrapping_add(2)].to_int()]
+                acc = acc.wrapping_add(v)
                 flags = flags.bit_or(v)
-                t = (t.shl(8) + v).bit_and(16777215)
-                p := (t * 2654435761).bit_and(4294967295).shr(17)
+                t = t.shl(8).wrapping_add(v).bit_and(16777215)
+                p := t.wrapping_mul(2654435761).bit_and(4294967295).shr(17)
                 w := p.shr(5)
                 words[w] = words[w].bit_or(1.shl(p.bit_and(31)))
+                i = i.wrapping_add(1)
             nl += acc.shr(40)
             lo = hi
         for i in e.max(s + 2)..stop + 2
