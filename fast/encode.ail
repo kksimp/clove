@@ -1,0 +1,207 @@
+## The fast engine's entropy encoder: tANS tables, the backward encode and the bit writer (fast.ail has the format).
+
+fn cumul(cnt List[int]) List[int]
+    mut cum := [0 for _ in 0..cnt.len()]
+    mut at := 0
+    for s in 0..cnt.len()
+        cum[s] = at
+        at += cnt[s]
+    cum
+
+## Encode table: for symbol s the states (count..2*count) map to T + the s-th table positions in
+## order, stored from index T on (the transforms' offsets carry the T).
+fn etable(cnt List[int], cum List[int], l int) List[int]
+    t := (1).shl(l)
+    tsym := spread(cnt, l)
+    mut cur := [x for x in cum]
+    mut st := [0 for _ in 0..2 * t]
+    for u in 0..t
+        s := tsym[u]
+        st[t + cur[s]] = t + u
+        cur[s] += 1
+    st
+
+## FSE symbol transforms, one int per symbol: the bit-count delta * 2^32 (the state x emits
+## ((x << 32) + entry) >> 48 bits, that is (x + delta) >> 16) plus the offset from x >> nbits
+## to the symbol's row in the encode table, which etable shifts by 2^l to keep it positive.
+fn transforms(cnt List[int], cum List[int], l int) List[int]
+    mut tt := [0 for _ in 0..cnt.len()]
+    for s in 0..cnt.len()
+        c := cnt[s]
+        if c > 0
+            mb := l - ilog2(c)
+            tt[s] = (mb.shl(16) - c.shl(mb)).shl(32) + cum[s] - c + (1).shl(l)
+    tt
+
+## Length codes by v = len - MINLEN: literal/length symbol + extra count * 512 + extra value * 8192.
+fn len_table() List[int]
+    mut lt := List[int]()
+    for v in 0..MAXLEN - MINLEN + 1
+        c := len_code(v)
+        lt.push(257 + c + len_extra(c).shl(9) + (v - len_base(c)).shl(13))
+    lt
+
+## Distance slots, packed slot + extra count * 64 + base * 2048: entry d for d <= 1024, else
+## entry 1025 + (d - 1) / 256 (above 512 a slot covers whole 256-blocks of d - 1).
+fn enc_dist_table() List[int]
+    mut dt := [0]
+    for d in 1..1025
+        c := dist_code(d)
+        dt.push(c + dist_extra(c).shl(6) + dist_base(c).shl(11))
+    for j in 0..WINDOW / 256
+        c := dist_code(j * 256 + 1)
+        dt.push(c + dist_extra(c).shl(6) + dist_base(c).shl(11))
+    dt
+
+struct Bits
+    out List[u8]
+    acc int
+    n int
+
+fn Bits.put(mut self, v int, k int)
+    self.acc = self.acc.bit_or(v.shl(self.n))
+    self.n += k
+    while self.n >= 8
+        self.out.push(self.acc.bit_and(255).to_u8())
+        self.acc = self.acc.shr(8)
+        self.n -= 8
+
+fn Bits.finish(mut self)
+    if self.n > 0
+        self.out.push(self.acc.bit_and(255).to_u8())
+        self.acc = 0
+        self.n = 0
+
+## The block for a parse: header, tANS state stream, extra-bits stream (layout in fast.ail).
+fn encode(tk Toks) List[u8]
+    toks := tk.toks
+    dists := tk.dists
+    k := toks.len()
+    lt := len_table()
+    dt := enc_dist_table()
+    # pass 1: symbols, frequencies and the forward extra-bits stream. ps[i] is the
+    # literal/length symbol, plus (slot + 1) * 512 for a match.
+    mut flit := [0 for _ in 0..NLIT]
+    mut fdist := [0 for _ in 0..NDIST]
+    mut ps := List[int]()
+    mut xo := List[u8]()
+    mut xacc := 0
+    mut xn := 0
+    for i in 0..k
+        t := toks[i]
+        if t < 256
+            flit[t] += 1
+            ps.push(t)
+        else
+            le := lt[t - 256]
+            ls := le.bit_and(511)
+            d := dists[i]
+            de := if d <= 1024 then dt[d] else dt[1025 + (d - 1).shr(8)]
+            dc := de.bit_and(63)
+            flit[ls] += 1
+            fdist[dc] += 1
+            ps.push(ls + (dc + 1).shl(9))
+            lk := le.shr(9).bit_and(15)
+            v := le.shr(13) + (d - de.shr(11)).shl(lk)
+            xacc = xacc.bit_or(v.shl(xn))
+            xn += lk + de.shr(6).bit_and(31)
+            if xn >= 32
+                xo.push(xacc.bit_and(255).to_u8())
+                xo.push(xacc.shr(8).bit_and(255).to_u8())
+                xo.push(xacc.shr(16).bit_and(255).to_u8())
+                xo.push(xacc.shr(24).bit_and(255).to_u8())
+                xacc = xacc.shr(32)
+                xn -= 32
+    while xn > 0
+        xo.push(xacc.bit_and(255).to_u8())
+        xacc = xacc.shr(8)
+        xn -= 8
+    lcnt := norm(flit, LL)
+    dcnt := norm(fdist, LD)
+    lcum := cumul(lcnt)
+    dcum := cumul(dcnt)
+    ltt := transforms(lcnt, lcum, LL)
+    dtt := transforms(dcnt, dcum, LD)
+    lst := etable(lcnt, lcum, LL)
+    dst := etable(dcnt, dcum, LD)
+    # pass 2: encode backwards. Each symbol's bits go under the ones already written
+    # (racc = racc << nb | bits) and 32-bit words leave from the top, so rb holds the
+    # state stream's words last first, aligned to its end.
+    mut rb := List[int]()
+    mut racc := 0
+    mut rn := 0
+    mut xc := TL
+    mut xp := TL
+    mut xd := TD
+    for j in 0..k
+        p := ps[k - 1 - j]
+        if p >= 512
+            ds := p.shr(9) - 1
+            de := dtt[ds]
+            dnb := (xd.shl(32) + de).shr(48)
+            dh := xd.shr(dnb)
+            racc = (racc - dh).shl(dnb) + xd
+            rn += dnb
+            xd = dst[dh + de.bit_and(4294967295)]
+        s := p.bit_and(511)
+        e := ltt[s]
+        nb := (xc.shl(32) + e).shr(48)
+        h := xc.shr(nb)
+        racc = (racc - h).shl(nb) + xc
+        rn += nb
+        nx := lst[h + e.bit_and(4294967295)]
+        xc = xp
+        xp = nx
+        if rn >= 32
+            rn -= 32
+            w := racc.shr(rn)
+            rb.push(w)
+            racc -= w.shl(rn)
+    # the three starting states head the stream: xp holds token 0's state (xa0), xc xa1.
+    # Afterwards the rn < 32 bits left in racc are the stream's first bits.
+    racc = racc.shl(LD) + (xd - TD)
+    racc = racc.shl(LL) + (xc - TL)
+    rn += LD + LL
+    if rn >= 32
+        rn -= 32
+        w0 := racc.shr(rn)
+        rb.push(w0)
+        racc -= w0.shl(rn)
+    racc = racc.shl(LL) + (xp - TL)
+    rn += LL
+    if rn >= 32
+        rn -= 32
+        w1 := racc.shr(rn)
+        rb.push(w1)
+        racc -= w1.shl(rn)
+    mut head_out := List[u8]()
+    head_out.push(VERSION.to_u8())
+    mut hw := Bits(out: head_out, acc: 0, n: 0)
+    for i in 0..NLIT + NDIST
+        c := if i < NLIT then lcnt[i] else dcnt[i - NLIT]
+        bl := bitlen(c)
+        hw.put(bl, 4)
+        if bl > 1
+            hw.put(c - (1).shl(bl - 1), bl - 1)
+    hw.finish()
+    mut res := hw.out
+    # the state stream forwards: the bits left in racc, then rb's words from its end
+    m := rb.len()
+    mlen := (m * 32 + rn + 7) / 8
+    res.push(mlen.bit_and(255).to_u8())
+    res.push(mlen.shr(8).bit_and(255).to_u8())
+    res.push(mlen.shr(16).bit_and(255).to_u8())
+    res.push(mlen.shr(24).bit_and(255).to_u8())
+    for j in 0..m
+        racc = racc.bit_or(rb[m - 1 - j].shl(rn))
+        res.push(racc.bit_and(255).to_u8())
+        res.push(racc.shr(8).bit_and(255).to_u8())
+        res.push(racc.shr(16).bit_and(255).to_u8())
+        res.push(racc.shr(24).bit_and(255).to_u8())
+        racc = racc.shr(32)
+    while rn > 0
+        res.push(racc.bit_and(255).to_u8())
+        racc = racc.shr(8)
+        rn -= 8
+    res.extend(xo)
+    res
