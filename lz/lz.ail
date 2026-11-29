@@ -385,7 +385,12 @@ pub fn compress(d List[u8], level int) List[u8]
         mut start := pos
         mut p := pos
         mut step := 0
-        while step < lazy and t.bit_and(511) < LAZY_NICE and p + 1 < n
+        # a repeat is taken at once: deferring it for a longer match at a new distance
+        # loses the repeat distances that structured data (tables, relocations) lives on
+        while step < lazy
+            and t.bit_and(511) < LAZY_NICE
+            and p + 1 < n
+            and t.shr(9).bit_and(2147483647) >= 4
             p += 1
             step += 1
             while nxt < p
