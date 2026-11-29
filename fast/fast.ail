@@ -15,9 +15,10 @@
 ## Lengths 4..273 and distances 1..2^20: both are coded as a slot of two mantissa bits plus
 ## an exponent, and the low bits raw (distance slots 0..41).
 ## Repeat distances (VERSION 4): the coder keeps the last three distances r0, r1, r2 (1, 4, 8 at
-## the block start). A match whose distance is r0, r1 or r2 is coded as distance symbol 42, 43 or
-## 44 with no extra bits, any other as its slot. After a match with distance d: r0 leaves them as
-## they are; r1 swaps r0 and r1; r2 or a new distance shifts them, r0 = d, r1 = old r0, r2 = old r1.
+## the block start). A match whose distance d > 4 is r0, r1 or r2 is coded as distance symbol 42,
+## 43 or 44 with no extra bits, any other as its slot (slots 0..3, d <= 4, have no extra bits
+## either). After symbol 42 they stay; after 43 r0 and r1 swap; after 44 or a slot they shift,
+## r0 = d, r1 = old r0, r2 = old r1.
 
 MINLEN := 4
 MAXLEN := 273
