@@ -371,7 +371,7 @@ fn cm_kind(pl List[int]) int
 ## Applies (enc) or undoes the plan's filters, segment by segment.
 fn apply(blk List[u8], pl List[int], enc bool) List[u8]
     # One copy of the block; each segment's filter writes into it in place.
-    mut out := [blk[k] for k in 0..blk.len()]
+    mut out := blk[0..blk.len()]
     mut lo := 0
     for j in 0..pl.len() / 2
         len := pl[2 * j]
