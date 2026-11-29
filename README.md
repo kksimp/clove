@@ -10,6 +10,7 @@ same bytes. It is the larger program for comparing AIL with C and with 7-Zip.
 ./ail run clove.ail l --json out.clove            # list (--json for agents)
 ./ail run clove.ail t out.clove                   # test: decode every block, check CRCs
 ./ail run clove.ail x out.clove dir               # extract
+./ail run clove.ail a --json out.clove src/       # a, c, x, d, t: one JSON summary, or -q for nothing
 ./ail run clove.ail read out.clove a.txt --range 0:4096   # part of one file, decoding only its blocks
 ./ail run clove.ail grep out.clove "TODO" -i      # lines holding the text; the trigram index skips blocks that cannot match
 ./ail run clove.ail describe --json out.clove     # kinds, line counts, codecs, index size, without decoding
@@ -17,6 +18,12 @@ same bytes. It is the larger program for comparing AIL with C and with 7-Zip.
 ./ail run clove.ail bench corpus.txt              # ratio, speed, round-trip check
 bench.sh corpus.txt                               # native build vs gzip/xz/zstd/7z
 ```
+
+`a`, `c`, `x`, `d` and `t` print a line per file and a total by default. With `--json` they print
+one object instead, `{"ok": true, "archive": ..., "entries": N, "bytes_in": N, "bytes_out": N,
+"blocks": N, "ms": N}` (`bytes_in` is what the command read: the files for `a`, the archive for `x`
+and `t`; `bytes_out` what it wrote or checked), and with `-q` nothing on success (`-q` wins over
+`--json`). Errors go to standard error either way, with a non-zero exit.
 
 Blocks compress and decode on every core. `-t N` with any command caps the
 threads at N (1 to 64; `AIL_THREADS=N` does the same); the archive's bytes do not
@@ -43,9 +50,19 @@ index: packed with the codec; unpacked, one column after another:
        per entry: varint modified ms minus the previous entry's (zigzag: 2d, or -2d-1 when negative)
        per entry: varint newlines before the entry in its first block;  per entry: varint newlines in it
        per block: varint packed length;  per block: u32 CRC32 of the raw block
-       per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits executable filter (0 none, 1 x86-64, 2 ARM64)
-data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it
+       per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits filter
+       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved
+data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it;
+       a block with filter 3 starts with a descriptor byte: low 4 bits the filter (1 x86-64,
+       2 ARM64, 3 delta), high 4 bits the delta stride
 ```
+
+Filters run before the codec and are undone after it. The executable filters turn relative call
+targets into absolute ones; the filter is chosen from the block's content (calls whose target
+repeats), so data sections inside programs stay unfiltered and code inside tars is filtered (max
+keeps the file header's filter where there is one). The delta filter stores each byte as its
+difference from the byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or
+8) comes from the order-0 entropy of a sample, and the block keeps it only when it codes smaller.
 
 Columns put alike values together, so the index packs well: 20,000 tiny JSON files make an index
 of 0.97 MB in CLV5 and 22 KB in CLV6. The index is packed with the fast engine, or with lz when
@@ -81,9 +98,11 @@ file's archive is about 1 KB smaller).
 
 A trigram is folded to ASCII lower case, hashed to 15 bits, and set in the block's filter, which is
 folded in half while under 30% full. A block's filter also holds the trigrams that start in its
-last two bytes, so a candidate block is one whose filter holds the first trigram of the text, and
-every trigram in its own filter or its successor's; the successor is decoded too, so matches that
-cross a boundary are found. `grep` treats the text as a literal (at most one block long), reports
+last two bytes. A candidate block is one whose filter holds every trigram of the text, or a run of
+its first trigrams while the successor's filter (or a successor with no filter) holds the rest, the
+split a match that crosses the boundary makes. The successor of a candidate is decoded only when it
+is a candidate itself, when the candidate's last bytes start the text, or when the candidate's last
+hit's line runs on into it, so matches and lines that cross a boundary are found. `grep` treats the text as a literal (at most one block long), reports
 the first match per line with file, line, the match's byte offset and the text around it (at most 512 bytes), skips blocks with a NUL byte
 unless `-a`, and stops at `--max` lines (default 200). Line numbers come from the newline counts,
 so no earlier block is decoded.
@@ -108,7 +127,33 @@ so no earlier block is decoded.
 `serve` speaks MCP (JSON-RPC, one message per line) with tools `clove_list`, `clove_describe`,
 `clove_read` and `clove_grep`; tool errors carry the same `clove.usage` and `clove.format` rules.
 It keeps the last archive's parsed index and trailer, and reads them again only when the path, size
-or modified time changes.
+or modified time changes; it also keeps the blocks the last `clove_read` decoded (reading the files of
+one block decodes it once) and the last `clove_list` or `clove_describe` text. The server is read-only:
+it has no add or extract tool.
+
+## In-place extraction (`x --in-place`)
+
+A zip or 7z archive must stay whole until the last file is out, so extracting needs the archive
+plus the whole output on disk. Clove's index is at the front and every block is independent, so
+`x --in-place ARCHIVE [DIR]` decodes from the last block backwards, a batch at a time: each block's
+bytes go into their files at their own offsets (a file first touched by its tail grows with zeros,
+sparse where the file system allows), the files the batch wrote are synced, and only then is the
+archive cut to the start of the batch's lowest block. The search trailer goes with the first cut;
+the archive is removed at the end. The spare space needed beyond the output is one batch of raw
+blocks (two per thread, 4 to 64; 8 MB for a fast archive at 4 threads), printed when it finishes.
+Extracting 60 MB of random data and 35 MB of text from a 68 MB archive peaked at 105 MB on disk in
+place, against 165 MB for `x` and a kept archive.
+
+Interruption is safe: a stopped run leaves an archive that ends exactly at a block's start, and
+`x --in-place` on it finishes the job with the blocks still whole (a batch written but not yet cut
+is written again with the same bytes). Link targets are kept in `ARCHIVE.clove-links` until the
+links are made at the end. The tree is the one `x` gives: the same bytes, links, modes and times.
+A partly consumed archive can only be finished this way: `t`, `x`, `read` and `grep` stop with
+`clove.format` and say so.
+
+The cost is one sync per file written (a file system has to put the bytes down before the archive
+gives up its copy): on the Linux cloud container `x --in-place` of 20,000 tiny files takes about
+5.5 s against 1.6 s for `x`; on one large file the two are within a quarter.
 
 ## Error rules
 
@@ -132,11 +177,13 @@ It is the default engine (`-m fast`); `-m lz` is the range-coded LZ with a greed
   adaptive table per order; a direct order-0 model; and a match model that follows the
   longest recent repeat of the last 5 bytes and predicts its next bit. Nibble buckets of
   16 slots with a check word, so a hash collision clears a bucket instead of mixing contexts.
-- Mixer: two logistic mixers over 19 inputs (each history's logit and linear lean, the
-  order-0 and match predictions, a bias), weight sets chosen by the partial byte and by the
-  previous byte with the match state; a final two-weight mixer per bit position joins them;
-  online gradient learning.
+- Mixer: four logistic mixers over 19 inputs (each history's logit and linear lean, the
+  order-0 and match predictions, a bias), weight sets chosen by the partial byte, by the
+  previous byte with the match state, by the byte before that, and by the current word (in
+  machine code the column in a 4-byte word with the byte 4 back); a second layer of four
+  weights, its set chosen by the match state and the bit position, joins them; online
+  gradient learning.
 - SSE: two stages by order-0 and order-1 context.
 - Coder: carry-less 32-bit binary arithmetic coder, 12-bit probabilities.
-- Not yet: a shared learned prior across blocks, a second mixer layer by context, per-file
+- Not yet: a shared learned prior across blocks, per-file
   type detection.

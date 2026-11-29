@@ -203,21 +203,41 @@ fn slots(pat bytes) List[int]
 ## The blocks (positions inside the file) of the file whose first global block is `first`
 ## and that has `nb` blocks, that can hold a match that starts in them.
 pub fn candidates(ix Index, b bytes, first int, nb int, pat bytes, binary bool) List[int]
+    [c.shr(1) for c in spans(ix, b, first, nb, pat, binary)]
+
+## `candidates`, each as 2 * j plus 1 when a match that starts in block j can cross into
+## block j + 1 (then that block's bytes are needed too). The trigrams of a match that
+## crosses split in two: those that start in block j are in its filter (it keeps the ones
+## that start in its last two bytes), and the rest are in the next block's. So the match
+## needs a split t >= 1 with the first t slots in block j and the others in block j + 1
+## (t may be all of them: a match whose trigrams all start in block j can still end in
+## the next block's first two bytes);
+## asking only that each slot be in one of the two let a block through whenever its
+## neighbour had no filter (binary) and the first slot was set.
+pub fn spans(ix Index, b bytes, first int, nb int, pat bytes, binary bool) List[int]
     mut out := List[int]()
     ss := slots(pat)
+    m := ss.len()
     for j in 0..nb
         g := first + j
         if not binary and ix.text[g] == 0
             continue
-        if ss.len() == 0
-            out.push(j)
+        if m == 0
+            out.push(2 * j + (if j + 1 < nb then 1 else 0))
             continue
-        mut ok := has(ix, b, g, ss[0])
-        for s in ss
-            if ok and not has(ix, b, g, s) and not (j + 1 < nb and has(ix, b, g + 1, s))
-                ok = false
-        if ok
-            out.push(j)
+        # a: how many leading slots block g holds; all of them means a match can lie in g
+        mut a := 0
+        while a < m and has(ix, b, g, ss[a])
+            a += 1
+        mut cross := false
+        if j + 1 < nb and a > 0
+            # c: the first slot from which block g + 1 holds every slot to the end
+            mut c := m
+            while c > 0 and has(ix, b, g + 1, ss[c - 1])
+                c -= 1
+            cross = c.max(1) <= a
+        if a == m or cross
+            out.push(2 * j + (if cross then 1 else 0))
     out
 
 fn same(buf bytes, i int, pat bytes, fold bool) bool
@@ -230,6 +250,22 @@ fn same(buf bytes, i int, pat bytes, fold bool) bool
         elif a != c
             return false
     true
+
+## Can a match of `pat` start in buf's last pat.len() - 1 bytes and go on past its end?
+## True when some tail of buf is a start of `pat`.
+pub fn may_cross(buf bytes, pat bytes, fold bool) bool
+    n := buf.len()
+    for p in (n - pat.len() + 1).max(0)..n
+        mut ok := true
+        mut k := 0
+        while ok and p + k < n
+            a := buf[p + k].to_int()
+            c := pat[k].to_int()
+            ok = if fold then lower(a) == lower(c) else a == c
+            k += 1
+        if ok
+            return true
+    false
 
 ## Where the matches that start in buf[0..own) are, the first of each line only.
 ## `starts` (ascending) are the positions in buf where a file starts: a line ends there too,
@@ -328,6 +364,32 @@ pub fn newlines(buf bytes, lo int, hi int) int
     assert_eq(scan(b"Beta", 4, b"bETA", false, []), [])
     # a file that starts at 5 begins a new line: "ab ab" then "ab"
     assert_eq(scan(b"ab abab", 7, b"ab", false, [5]), [0, 5])
+
+@test fn may_cross_needs_a_start_of_the_text_at_the_end()
+    assert(may_cross(b"abc xy", b"xyz", false))
+    assert(may_cross(b"abc x", b"xyz", false))
+    assert(not may_cross(b"abc xz", b"xyz", false))
+    assert(may_cross(b"abc X", b"xyz", true))
+    assert(not may_cross(b"abc X", b"xyz", false))
+    # a whole match at the end ends inside buf: it does not cross
+    assert(not may_cross(b"xyz", b"xyz", false))
+    assert(may_cross(b"", b"", false) == false)
+
+@test fn spans_split_a_crossing_match()
+    # block 0 ends with "...zz q", block 1 starts "uux": "zqquux" crosses at "qq|uux"
+    a := b"aaaa bbbb zzqq"
+    d := b"uux cccc dddd"
+    mut raw := a.to_list()
+    raw.extend(d.to_list())
+    data := bytes.from_list(raw)
+    mut e := entry(data, 0, a.len())
+    e.extend(entry(data, a.len(), data.len()))
+    b := bytes.from_list([x.to_u8() for x in trailer(e, 2, SMALL + 1)])
+    ix := load(b, 2)
+    assert_eq(spans(ix, b, 0, 2, b"zzqquux", false), [1])
+    assert_eq(candidates(ix, b, 0, 2, b"zzqquux", false), [0])
+    # every slot in one of the two blocks, but no split: "cccc" before "zzqq"
+    assert_eq(spans(ix, b, 0, 2, b"ccczzq", false), [])
 
 @test fn slots_fold_case()
     assert_eq(slot(65, 66, 67), slot(97, 98, 99))
