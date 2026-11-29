@@ -22,12 +22,13 @@ tmp=$(mktemp -d)
 trap 'git worktree remove --force "$tmp/base" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
 git worktree add --detach "$tmp/base" "$base" >/dev/null 2>&1 || { echo "ENGINE GATE RED (no commit $base)"; exit 1; }
 # The driver needs the engine modules beside it (a module is a directory under the package root).
+# They are copied, not linked: the build cache misses an edit to a module behind a symlink.
 build() { # tree out
   local p="$tmp/pkg-$2"
   mkdir -p "$p"
-  for m in lz fast crc; do ln -s "$1/$m" "$p/$m"; done
+  for m in lz fast crc; do cp -R "$1/$m" "$p/$m"; done
   cp tools/enginebench/enginebench.ail "$p/"
-  (cd "$p" && "$ail_dir/ail" build enginebench.ail -o "$tmp/$2" >"$tmp/$2.log" 2>&1) || { cat "$tmp/$2.log"; echo "ENGINE GATE RED (build $2)"; exit 1; }
+  (cd "$p" && "$ail_dir/ail" build --no-cache enginebench.ail -o "$tmp/$2" >"$tmp/$2.log" 2>&1) || { cat "$tmp/$2.log"; echo "ENGINE GATE RED (build $2)"; exit 1; }
 }
 build "$tmp/base" eb-base
 build "$PWD" eb-new
