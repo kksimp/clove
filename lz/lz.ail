@@ -214,8 +214,9 @@ fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, m
         return 0
     mut best := minl - 1
     mut bd := 0
-    mut pl := 0
-    mut pd := 0
+    mut gl := 0
+    mut gd := 0
+    mut bg := -1000
     mut cand := head[hash4(d, pos)].to_int()
     mut tries := depth
     mut want := d[pos.wrapping_add(best)]
@@ -224,10 +225,13 @@ fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, m
         if d[c.wrapping_add(best)] == want
             l := match_len(d, c, pos, limit)
             if l > best
-                pl = best
-                pd = bd
                 best = l
                 bd = pos.wrapping_sub(c).wrapping_sub(1)
+                g := l * LW - bits_of(bd + 1)
+                if g >= bg
+                    bg = g
+                    gl = l
+                    gd = bd
                 if l >= limit
                     break
                 want = d[pos.wrapping_add(best)]
@@ -235,9 +239,7 @@ fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, m
         tries = tries.wrapping_sub(1)
     if best < minl
         return 0
-    if pl + 1 == best and pl >= minl and bd.shr(7) > pd
-        return pd.shl(9) + pl
-    bd.shl(9) + best
+    gd.shl(9) + gl
 
 ## The longest repeat at `pos` of at least 2 bytes, packed as length * 4 + index,
 ## 0 if none.
@@ -320,21 +322,22 @@ LAZY_NICE := 32
 LAZYB := 3
 
 ## Levels 1 to 6: chain depth (candidates per search) and lazy steps (positions
-## after a match's start tried for a better one, each searched at half the depth).
+## after a match's start tried for a better one, each searched at a quarter of
+## the depth).
 fn depth_of(level int) int
     if level <= 1
         return 4
     if level == 2
         return 8
-    if level <= 4
+    if level == 3
         return 16
+    if level == 4
+        return 24
     if level == 5
         return 32
     64
 
 fn lazy_of(level int) int
-    if level <= 1
-        return 0
     if level <= 3
         return 1
     2
@@ -353,6 +356,7 @@ pub fn compress(d List[u8], level int) List[u8]
     n := d.len()
     depth := depth_of(level)
     lazy := lazy_of(level)
+    pdepth := depth.shr(2).max(1)
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
     mut head := [(0).to_u32() for _ in 0..HSIZE]
     mut prev := [(0).to_u32() for _ in 0..n]
@@ -388,16 +392,7 @@ pub fn compress(d List[u8], level int) List[u8]
             while nxt < p
                 ins(mut head, mut prev, d, nxt, n)
                 nxt = nxt.wrapping_add(1)
-            t2 := best_at(
-                d,
-                prev,
-                head,
-                reps,
-                p,
-                n,
-                depth.shr(1).max(1),
-                t.shr(40) - 512 + step * LAZYB,
-            )
+            t2 := best_at(d, prev, head, reps, p, n, pdepth, t.shr(40) - 512 + step * LAZYB)
             if t2 >= 0
                 t = t2
                 start = p
