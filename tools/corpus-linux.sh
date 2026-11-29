@@ -52,14 +52,24 @@ for p in sys.argv[1:]:
     sys.stdout.buffer.write(b"P6\n%d %d\n255\n" % im.size + im.tobytes())
 ' 2>/dev/null | keep image
 fi
+# Already-compressed media as shipped: the wallpaper JPEG and PNG files, joined, not decoded
+[ -d "$w/ubuntu-wallpapers-noble" ] && files "$w/ubuntu-wallpapers-noble" \( -name '*.jpg' -o -name '*.png' \) | xargs -0 cat 2>/dev/null | keep media
 pkg alsa-utils && files "$w/alsa-utils" -name '*.wav' | xargs -0 cat 2>/dev/null | keep audio
 # Synthetic: logs, random, and already compressed
 awk -v n="$cap" 'BEGIN{srand(1); while (s < n) { l = sprintf("2026-10-25T12:%02d:%02d level=%s req=%d path=/api/v1/items/%d ms=%d\n", int(rand()*60), int(rand()*60), (rand()<.9?"info":"warn"), int(rand()*1e6), int(rand()*500), int(rand()*900)); printf "%s", l; s += length(l) } }' | keep logs
 python3 -I -c 'import random,sys; random.seed(1); sys.stdout.buffer.write(random.randbytes(int(sys.argv[1])))' "$cap" | keep random
 gzip -6 -n -c "$out/dict" | keep gzipped
-# Mixed: 1.5 MB pieces of prose, audio, image, source and machine code in one file, so a block
-# spans kinds (per-segment filters, window priming)
-for k in prose audio image source exe; do [ -f "$out/$k" ] && head -c 1572864 "$out/$k"; done | keep mixed
+# Package files as downloaded (compressed members inside an ar archive)
+files "$w/deb" -name '*.deb' | xargs -0 cat 2>/dev/null | keep debs
+# One stream with blocks of every kind: 1.5 MB pieces of prose, media, source and
+# machine code in turn, as a tar
+mkdir -p "$w/mixed"
+for r in 0 1 2; do
+  for k in prose media source exe; do
+    [ -f "$out/$k" ] && tail -c +$(( r * 1572864 + 1 )) "$out/$k" | head -c 1572864 >"$w/mixed/$r-$k"
+  done
+done
+tar -C "$w/mixed" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . | keep mixed
 for f in "$out"/*; do [ -s "$f" ] || rm -f "$f"; done
 (cd "$out" && rm -f MANIFEST && for f in *; do printf '%s %d %s\n' "$f" "$(wc -c <"$f")" "$(sha256sum <"$f" | cut -d' ' -f1)"; done >"$w/m" && mv "$w/m" MANIFEST)
 cat "$out/MANIFEST"
