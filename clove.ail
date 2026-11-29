@@ -210,8 +210,6 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
         par for i in first..last
             s := i * bsize
             e := (s + bsize).min(data.len())
-            # A comprehension, not `data[s..e].to_list()`: at the AIL pin `to_list` also
-            # allocates 8 bytes per element (8 MB of garbage per 1 MB block).
             blk := [data[k] for k in s..e]
             # The executable filter comes from the block's content: data sections of programs
             # code smaller unfiltered (lib opt 2.8%). cm keeps the file header's filter where
@@ -282,7 +280,6 @@ fn decode(
     # constructor calls, and no method that changes a captured value; anything else runs
     # the loop on one core.
     par for i in first..last
-        # A comprehension, not a slice and `to_list`: see `pack`.
         comp := [data[k] for k in offs[i] - base..offs[i] - base + clens[i]]
         kind := engines[i].shr(4).bit_and(3)
         codec := engines[i].bit_and(15)
@@ -760,9 +757,6 @@ fn index_raw(files List[FileEnt], clens List[int], crcs List[int], engines List[
     h.extend(engines)
     h
 
-## The bytes of `b` as a list. At the AIL pin `b.to_list()` also allocates 8 bytes per
-## element, and a copy of its result (`mut xs := b.to_list()`) keeps that width; a
-## comprehension's list is one byte per element.
 fn byte_list(b bytes) List[u8]
     [b[k] for k in 0..b.len()]
 
