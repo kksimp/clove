@@ -546,14 +546,24 @@ fn Writer.flush(mut self, last bool) ! fs.IoError
 
 ## Appends one piece of a file whose executable kind is `kind`; returns its newlines.
 fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
+    # Walk the piece one block-aligned run at a time: a run that starts a block pushes
+    # that block's kind and restarts the block's newline count.
+    n := piece.len()
     mut nl := 0
-    for i in 0..piece.len()
-        if (self.pos + i) % self.bsize == 0
+    mut i := 0
+    while i < n
+        at := (self.pos + i) % self.bsize
+        if at == 0
             self.kinds.push(kind)
             self.nl_run = 0
-        if piece[i] == 10
-            nl += 1
-            self.nl_run += 1
+        stop := (i + self.bsize - at).min(n)
+        mut c := 0
+        for j in i..stop
+            if piece[j] == 10
+                c += 1
+        nl += c
+        self.nl_run += c
+        i = stop
     self.pos += piece.len()
     if self.buf.len() == 0 and piece.len() == self.batch()
         # A whole batch read in one piece is packed as it is, with no copy into `buf`.
@@ -624,7 +634,17 @@ fn cmd_add(
         ents.push(f)
     w.flush(true)?
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
-    fs.append_bytes(archive, fs.read_bytes(tmp)?)?
+    # Copy the packed blocks after the header a batch at a time, so memory does not grow
+    # with the archive.
+    step := BATCH * bsize
+    tsize := fs.metadata(tmp)?.size
+    mut at := 0
+    while at < tsize
+        chunk := fs.read_range(tmp, at, step.min(tsize - at))?
+        if chunk.len() == 0
+            return Usage(text: "{tmp} shrank while being copied")
+        fs.append_bytes(archive, chunk)?
+        at += chunk.len()
     fs.append_bytes(archive, to_bytes(search.trailer(w.index)))?
     fs.remove(tmp)?
     print("{ents.len()} entries, {w.pos} -> {fs.metadata(archive)?.size} bytes")
@@ -637,6 +657,7 @@ fn dest_of(dir str, name str) str
 fn spill(a Archive, i int, blk List[u8], dir str, fi0 int) int ! fs.IoError
     bs := i * a.bsize
     be := bs + blk.len()
+    whole := bytes.from_list(blk)
     mut fi := fi0
     mut k := fi
     while k < a.files.len() and a.files[k].off < be
@@ -644,7 +665,7 @@ fn spill(a Archive, i int, blk List[u8], dir str, fi0 int) int ! fs.IoError
         if f.kind == 0 and f.size > 0 and f.off + f.size > bs
             lo := f.off.max(bs)
             hi := (f.off + f.size).min(be)
-            piece := bytes.from_list(blk[lo - bs..hi - bs])
+            piece := if lo == bs and hi == be then whole else whole[lo - bs..hi - bs]
             dest := dest_of(dir, f.name)
             if lo == f.off
                 fs.write_bytes(dest, piece)?
@@ -660,14 +681,22 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
     for f in a.files
         if not safe(f.name)
             return Bad(why: "unsafe name {f.name}")
+    # Each directory is made once: `make_dir` tries every parent of its path, so calling
+    # it for each file's parent cost several system calls per file.
+    mut made := Set[str]()
     for f in a.files
         dest := dest_of(dir, f.name)
         if f.kind == 1
-            fs.make_dir(dest)?
+            if not made.contains(dest)
+                fs.make_dir(dest)?
+                made.add(dest)
         else
             parts := dest.split("/")
             if parts.len() > 1
-                fs.make_dir(parts[0..parts.len() - 1].join("/"))?
+                parent := parts[0..parts.len() - 1].join("/")
+                if not made.contains(parent)
+                    fs.make_dir(parent)?
+                    made.add(parent)
             if f.size == 0
                 fs.write_bytes(dest, b"")?
     mut fi := 0
@@ -693,26 +722,53 @@ fn packed_of(a Archive, f FileEnt) int
 
 ## A JSON string literal, quotes included.
 fn js(s str) str
-    Json.Str(s).to_text()
+    for c in s.to_bytes()
+        if c < 32 or c > 126 or c == 34 or c == 92
+            return Json.Str(s).to_text()
+    "\"{s}\""
+
+## Where JSON text goes: kept and joined (`stream` false), or written to standard output
+## in pieces as it is made, so a long listing is never one string.
+struct Sink
+    stream bool
+    parts List[str]
+
+fn Sink.put(mut self, s str)
+    if self.stream
+        io.write_bytes(s.to_bytes())
+    else
+        self.parts.push(s)
+
+## The text kept, or "" once the rest is written.
+fn Sink.done(mut self) str
+    all := self.parts.join("")
+    self.parts = List[str]()
+    if self.stream
+        io.write_bytes(all.to_bytes())
+        return ""
+    all
 
 fn kind_name(k int) str
     if k == 1 then "dir" else if k == 2 then "link" else "file"
 
-fn list_json(archive str) str ! CloveError | fs.IoError
-    a := load_archive(archive)?
+fn list_json(archive str, a Archive, mut out Sink)
+    out.put("\{\"archive\": {js(archive)}, \"block_size\": {a.bsize}, \"files\": [")
     mut size := 0
     mut packed := 0
-    mut items := List[str]()
-    for f in a.files
+    for i in 0..a.files.len()
+        f := a.files[i]
         c := packed_of(a, f)
-        items.push("\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"modified_ms\": {f.mtime}}")
+        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"modified_ms\": {f.mtime}}")
         size += f.size
         packed += c
-    "\{\"archive\": {js(archive)}, \"block_size\": {a.bsize}, \"files\": [{items.join(", ")}], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}}"
+    out.put("], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}}")
 
 fn cmd_list(archive str, json bool) ! CloveError | fs.IoError
     if json
-        print(list_json(archive)?)
+        mut out := Sink(stream: true, parts: [])
+        list_json(archive, load_archive(archive)?, mut out)
+        out.put("\n")
+        out.done()
         return
     a := load_archive(archive)?
     mut size := 0
@@ -743,8 +799,7 @@ fn find_file(a Archive, name str) int
     -1
 
 ## Bytes lo..hi of one file; only the blocks that cover them are decoded.
-fn read_part(archive str, name str, lo int, hi int) bytes ! CloveError | fs.IoError
-    a := load_archive(archive)?
+fn read_part(archive str, a Archive, name str, lo int, hi int) bytes ! CloveError | fs.IoError
     found := find_file(a, name)
     if found < 0
         return Usage(text: "{name} is not in {archive}")
@@ -768,13 +823,12 @@ fn read_part(archive str, name str, lo int, hi int) bytes ! CloveError | fs.IoEr
     bytes.from_list(buf[s..s + end - lo])
 
 fn cmd_read(archive str, name str, lo int, hi int, out str) ! CloveError | fs.IoError
-    part := read_part(archive, name, lo, hi)?
+    part := read_part(archive, load_archive(archive)?, name, lo, hi)?
     if out == ""
         print(part.text())
     else
         fs.write_bytes(out, part)?
 
-CHUNK := 32
 HITTEXT := 512
 
 struct Hit
@@ -791,35 +845,77 @@ struct Found
     decoded int
     skipped int
 
-## The search trailer, read from the end of the archive; `ok` false when there is none.
-fn load_index(archive str, nblk int) search.Index ! fs.IoError
-    none_found := search.Index(ok: false, nl: [], text: [], ks: [], offs: [])
+## The search trailer and the bytes it points into (`ix.offs` are offsets in `b`).
+struct Tail
+    ix search.Index
+    b bytes
+
+## Most trailers fit in one read from the end: 64 blocks with full 4 KB filters.
+TAIL_READ := 262144
+
+fn word_at(b bytes, pos int) int
+    b[pos].to_int()
+        + b[pos + 1].to_int().shl(8)
+        + b[pos + 2].to_int().shl(16)
+        + b[pos + 3].to_int().shl(24)
+
+## The search trailer, read from the end of the archive with one stat and, for most
+## archives, one read; `ix.ok` is false when there is none.
+fn load_tail(archive str, nblk int) Tail ! fs.IoError
+    none_found := Tail(ix: search.Index(ok: false, nl: [], text: [], ks: [], offs: []), b: b"")
     n := fs.metadata(archive)?.size
     if n < 8
         return none_found
-    tail8 := fs.read_range(archive, n - 8, 8)?
-    tlen := tail8[0].to_int()
-        + tail8[1].to_int().shl(8)
-        + tail8[2].to_int().shl(16)
-        + tail8[3].to_int().shl(24)
+    t := fs.read_range(archive, n - n.min(TAIL_READ), n.min(TAIL_READ))?
+    if t.len() < 8
+        return none_found
+    tlen := word_at(t, t.len() - 8)
     if tlen < 8 or tlen > n
         return none_found
-    search.load(fs.read_range(archive, n - tlen, tlen)?, nblk)
+    b := if tlen <= t.len() then t[t.len() - tlen..t.len()] else fs.read_range(
+        archive,
+        n - tlen,
+        tlen,
+    )?
+    Tail(ix: search.load(b, nblk), b: b)
 
-## The bytes of the trailer the index points into (ix.offs are offsets in it).
-fn index_bytes(archive str) bytes ! fs.IoError
-    n := fs.metadata(archive)?.size
-    tail8 := fs.read_range(archive, n - 8, 8)?
-    tlen := tail8[0].to_int()
-        + tail8[1].to_int().shl(8)
-        + tail8[2].to_int().shl(16)
-        + tail8[3].to_int().shl(24)
-    fs.read_range(archive, n - tlen, tlen)?
+## Decodes the blocks `gs` (global numbers, ascending) of the archive in one read; the
+## result is in the order of `gs`, and a damaged block comes back empty.
+fn grep_batch(archive str, a Archive, gs List[int]) List[List[u8]] ! CloveError | fs.IoError
+    last := gs[gs.len() - 1]
+    gbase := a.offs[gs[0]]
+    gend := a.offs[last] + a.clens[last]
+    data := part_of(archive, gbase, gend)?
+    if data.len() < gend - gbase
+        return Bad(why: "the archive ends inside block {last}")
+    decode(
+        data,
+        gbase,
+        [a.offs[g] for g in gs],
+        [a.clens[g] for g in gs],
+        [a.engines[g] for g in gs],
+        [a.crcs[g] for g in gs],
+        [raw_len(a.total, a.bsize, g) for g in gs],
+        0,
+        gs.len(),
+    )
 
-## Lines of `pat` in the archive's files. With the trigram trailer, only blocks whose filter
-## can hold the text are decoded (plus the next block of a candidate, for a match that
-## crosses the boundary); without it every block is. A file's bytes may start and end
-## inside blocks it shares with its neighbours, so hits are kept to the file's range.
+## A batch of blocks to decode stops at BATCH blocks or at a gap this wide, so a sparse
+## set of candidates does not read the archive between them.
+GREP_GAP := 262144
+
+## The first index in the ascending list `xs` whose value is at least `v`.
+fn lower_bound(xs List[int], v int) int
+    mut lo := 0
+    mut hi := xs.len()
+    while lo < hi
+        mid := (lo + hi) / 2
+        if xs[mid] < v
+            lo = mid + 1
+        else
+            hi = mid
+    lo
+
 fn run_grep(
     archive str,
     pat str,
@@ -829,24 +925,80 @@ fn run_grep(
     only str,
 ) Found ! CloveError | fs.IoError
     a := load_archive(archive)?
+    if pat.to_bytes().len() == 0
+        return Usage(text: "grep needs text to look for")
+    if pat.to_bytes().len() > a.bsize
+        return Usage(text: "the text is longer than the block ({a.bsize} bytes)")
+    grep_in(archive, a, load_tail(archive, a.offs.len())?, pat, fold, binary, max, only)
+
+## Lines of `pat` in the archive's files. With the trigram trailer, only blocks whose filter
+## can hold the text are decoded (plus the next block of a candidate, for a match that
+## crosses the boundary); without it every block is. Each block is decoded and scanned
+## once, however many files share it; the hits are then given to the files in index
+## order, kept to each file's range, with line numbers from the newline counts.
+fn grep_in(
+    archive str,
+    a Archive,
+    tl Tail,
+    pat str,
+    fold bool,
+    binary bool,
+    max int,
+    only str,
+) Found ! CloveError | fs.IoError
     pb := pat.to_bytes()
     if pb.len() == 0
         return Usage(text: "grep needs text to look for")
     if pb.len() > a.bsize
         return Usage(text: "the text is longer than the block ({a.bsize} bytes)")
-    ix := load_index(archive, a.offs.len())?
-    tail := if ix.ok then index_bytes(archive)? else b""
+    ix := tl.ix
+    nblk := a.offs.len()
     mut r := Found(hits: [], truncated: false, indexed: ix.ok, blocks: 0, decoded: 0, skipped: 0)
-    for f in a.files
+    # Pass 1: each file's candidate blocks, and every block that must be decoded.
+    mut fidx := List[int]()
+    mut fcands := List[List[int]]()
+    mut want := [false for _ in 0..nblk]
+    for fi in 0..a.files.len()
+        f := a.files[fi]
         if (only != "" and f.name != only) or f.kind != 0 or f.size == 0
             continue
         first := first_block(f, a.bsize)
         nb := end_block(f, a.bsize) - first
+        cands := if ix.ok then search.candidates(
+            ix,
+            tl.b,
+            first,
+            nb,
+            pb,
+            binary,
+        ) else [j for j in 0..nb]
+        for j in cands
+            want[first + j] = true
+            if j + 1 < nb
+                want[first + j + 1] = true
+        fidx.push(fi)
+        fcands.push(cands)
+    mut need := List[int]()
+    for g in 0..nblk
+        if want[g]
+            need.push(g)
+    # Pass 2: blocks decode in batches in archive order as the files reach them, and a
+    # block before the current one is dropped, since no later file can reach back to it.
+    mut blk := [List[u8]() for _ in 0..nblk]
+    mut have := [false for _ in 0..nblk]
+    mut cat := [b"" for _ in 0..nblk]
+    mut hits := [List[int]() for _ in 0..nblk]
+    mut scanned := [false for _ in 0..nblk]
+    mut ni := 0
+    mut dropped := 0
+    for t in 0..fidx.len()
+        f := a.files[fidx[t]]
+        first := first_block(f, a.bsize)
+        nb := end_block(f, a.bsize) - first
+        cands := fcands[t]
         r.blocks += nb
-        mut cands := [j for j in 0..nb]
         mut pre := [0 for _ in 0..nb]
         if ix.ok
-            cands = search.candidates(ix, tail, first, nb, pb, binary)
             if not binary
                 for j in 0..nb
                     if ix.text[first + j] == 0
@@ -857,73 +1009,74 @@ fn run_grep(
                 pre[j] -= f.nl0
         mut running := 0
         mut last_end := -1
-        mut c0 := 0
-        while c0 < cands.len() and not r.truncated
-            c1 := (c0 + CHUNK).min(cands.len())
-            mut need := List[int]()
-            for j in cands[c0..c1]
-                if need.len() == 0 or need[need.len() - 1] < j
-                    need.push(j)
-                if j + 1 < nb
-                    need.push(j + 1)
-            mut at := [-1 for _ in 0..nb]
-            for t in 0..need.len()
-                at[need[t]] = t
-            rl := [raw_len(a.total, a.bsize, first + j) for j in need]
-            gbase := a.offs[first + need[0]]
-            gend := a.offs[first + need[need.len() - 1]] + a.clens[first + need[need.len() - 1]]
-            data := part_of(archive, gbase, gend)?
-            if data.len() < gend - gbase
-                return Bad(why: "the archive ends inside block {first + need[need.len() - 1]}")
-            got := decode(
-                data,
-                gbase,
-                [a.offs[first + j] for j in need],
-                [a.clens[first + j] for j in need],
-                [a.engines[first + j] for j in need],
-                [a.crcs[first + j] for j in need],
-                rl,
-                0,
-                need.len(),
-            )
-            r.decoded += need.len()
-            for t in 0..need.len()
-                if got[t].len() != rl[t]
-                    return Bad(why: "{f.name}: block {need[t]} is damaged")
-            for j in cands[c0..c1]
-                own := bytes.from_list(got[at[j]])
-                buf := if j + 1 < nb then own + bytes.from_list(got[at[j + 1]]) else own
-                bs := (first + j) * a.bsize
-                # the file's bytes inside this block, and its end inside buf
-                flo := (f.off - bs).max(0)
-                fend := (f.off + f.size - bs).min(buf.len())
-                before := if ix.ok then pre[j] else running
-                mut lastp := flo
-                mut nlc := 0
-                for p in search.scan(buf, own.len(), pb, fold)
-                    if p < flo or p + pb.len() > fend
-                        continue
-                    if r.hits.len() >= max
-                        r.truncated = true
-                        break
-                    if bs + p < last_end
-                        continue
-                    s := search.line_start(buf, p).max(flo)
-                    nlc += search.newlines(buf, lastp, s)
-                    lastp = s
-                    w := (p - HITTEXT / 4).max(s)
-                    e := search.line_end(buf, p).min(fend)
-                    last_end = bs + e
-                    r.hits.push(Hit(
-                        file: f.name,
-                        line: before + nlc + 1,
-                        offset: bs + p - f.off,
-                        text: buf[w..e.min(w + HITTEXT)].text(),
-                    ))
-                running += search.newlines(own, flo, fend.min(own.len()))
-                if r.truncated
+        for j in cands
+            g := first + j
+            while dropped < g
+                blk[dropped] = List[u8]()
+                cat[dropped] = b""
+                hits[dropped] = List[int]()
+                dropped += 1
+            if not scanned[g]
+                # g, and g + 1 when it is wanted, must be decoded
+                top := if g + 1 < nblk and want[g + 1] then g + 1 else g
+                while not have[top]
+                    mut gs := [need[ni]]
+                    ni += 1
+                    while ni < need.len() and gs.len() < BATCH
+                        prev := gs[gs.len() - 1]
+                        if a.offs[need[ni]] - (a.offs[prev] + a.clens[prev]) > GREP_GAP
+                            break
+                        gs.push(need[ni])
+                        ni += 1
+                    got := grep_batch(archive, a, gs)?
+                    r.decoded += gs.len()
+                    for q in 0..gs.len()
+                        blk[gs[q]] = got[q]
+                        have[gs[q]] = true
+                for h in g..top + 1
+                    if blk[h].len() != raw_len(a.total, a.bsize, h)
+                        return Bad(why: "{f.name}: block {h - first} is damaged")
+                own := bytes.from_list(blk[g])
+                buf := if top > g then own + bytes.from_list(blk[top]) else own
+                hits[g] = search.scan(buf, own.len(), pb, fold)
+                cat[g] = buf
+                scanned[g] = true
+            buf := cat[g]
+            own_len := raw_len(a.total, a.bsize, g)
+            bs := g * a.bsize
+            # the file's bytes inside this block, and its end inside buf
+            flo := (f.off - bs).max(0)
+            fend := (f.off + f.size - bs).min(buf.len())
+            before := if ix.ok then pre[j] else running
+            mut lastp := flo
+            mut nlc := 0
+            mut k := lower_bound(hits[g], flo)
+            while k < hits[g].len()
+                p := hits[g][k]
+                k += 1
+                if p + pb.len() > fend
                     break
-            c0 = c1
+                if r.hits.len() >= max
+                    r.truncated = true
+                    break
+                if bs + p < last_end
+                    continue
+                s := search.line_start(buf, p, flo)
+                nlc += search.newlines(buf, lastp, s)
+                lastp = s
+                w := (p - HITTEXT / 4).max(s)
+                e := search.line_end(buf, p).min(fend)
+                last_end = bs + e
+                r.hits.push(Hit(
+                    file: f.name,
+                    line: before + nlc + 1,
+                    offset: bs + p - f.off,
+                    text: buf[w..e.min(w + HITTEXT)].text(),
+                ))
+            if not ix.ok
+                running += search.newlines(buf, flo, fend.min(own_len))
+            if r.truncated
+                break
         if r.truncated
             break
     r
@@ -972,31 +1125,33 @@ fn engines_of(a Archive, f FileEnt) List[int]
     n
 
 ## One JSON object that tells an agent what is inside before it reads anything.
-fn describe_json(archive str) str ! CloveError | fs.IoError
-    a := load_archive(archive)?
-    ix := load_index(archive, a.offs.len())?
-    mut items := List[str]()
+fn describe_json(archive str, a Archive, ix search.Index, mut out Sink)
+    out.put("\{\"archive\": {js(archive)}, \"block_size\": {a.bsize}, \"files\": [")
     mut size := 0
     mut packed := 0
-    for f in a.files
+    for i in 0..a.files.len()
+        f := a.files[i]
         en := engines_of(a, f)
         c := packed_of(a, f)
         size += f.size
         packed += c
-        items.push("\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
+        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
     mut index_bytes := 0
     if ix.ok
         for k in ix.ks
             index_bytes += 6 + search.pow2(k) / 8
         index_bytes += 8
-    "\{\"archive\": {js(archive)}, \"block_size\": {a.bsize}, \"files\": [{items.join(", ")}], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}, \"index\": \{\"trigram\": {ix.ok}, \"bytes\": {index_bytes}}}"
+    out.put("], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}, \"index\": \{\"trigram\": {ix.ok}, \"bytes\": {index_bytes}}}")
 
 fn cmd_describe(archive str, json bool) ! CloveError | fs.IoError
-    if json
-        print(describe_json(archive)?)
-        return
     a := load_archive(archive)?
-    ix := load_index(archive, a.offs.len())?
+    ix := load_tail(archive, a.offs.len())?.ix
+    if json
+        mut out := Sink(stream: true, parts: [])
+        describe_json(archive, a, ix, mut out)
+        out.put("\n")
+        out.done()
+        return
     for f in a.files
         print("{f.size:>12} {packed_of(a, f):>12} {kind_of(ix, a, f):<8} {f.nls:>9} lines  {f.name}")
     print("{a.files.len()} entries, {a.offs.len()} blocks of {a.bsize} bytes, trigram index: {if ix.ok then "yes" else "no"}")
@@ -1045,19 +1200,65 @@ fn tools_json() str
 
 SERVE_CAP := 65536
 
-fn call_tool(name str, args Json) str ! CloveError | fs.IoError
+## The archive `serve` read last, kept while its path, size and modified time stay the same.
+struct Cached
+    ok bool
+    path str
+    size int
+    mtime int
+    a Archive
+    tl Tail
+
+fn no_cache() Cached
+    Cached(
+        ok: false,
+        path: "",
+        size: 0,
+        mtime: 0,
+        a: Archive(bsize: 0, total: 0, files: [], offs: [], clens: [], crcs: [], engines: []),
+        tl: Tail(ix: search.Index(ok: false, nl: [], text: [], ks: [], offs: []), b: b""),
+    )
+
+## The parsed archive and trailer of `archive`, from the cache when the file has not changed.
+fn cached(mut c Cached, archive str) ! CloveError | fs.IoError
+    m := fs.metadata(archive) else
+        # Let load_archive give its usual error for a file that cannot be read.
+        c = no_cache()
+        load_archive(archive)?
+        return Usage(text: "{archive} cannot be read")
+    if c.ok and c.path == archive and c.size == m.size and c.mtime == m.modified_ms
+        return
+    c = no_cache()
+    a := load_archive(archive)?
+    tl := load_tail(archive, a.offs.len())?
+    c = Cached(ok: true, path: archive, size: m.size, mtime: m.modified_ms, a: a, tl: tl)
+
+fn call_tool(name str, args Json, mut c Cached) str ! CloveError | fs.IoError
     archive := args.text("archive", "")
     if archive == ""
         return Usage(text: "{name} needs an archive")
+    if name != "clove_list"
+        and name != "clove_describe"
+        and name != "clove_read"
+        and name != "clove_grep"
+        return Usage(text: "unknown tool {name}")
+    cached(mut c, archive)?
     match name
-        "clove_list" => list_json(archive)?
-        "clove_describe" => describe_json(archive)?
+        "clove_list" =>
+            mut out := Sink(stream: false, parts: [])
+            list_json(archive, c.a, mut out)
+            out.done()
+        "clove_describe" =>
+            mut out := Sink(stream: false, parts: [])
+            describe_json(archive, c.a, c.tl.ix, mut out)
+            out.done()
         "clove_read" =>
             lo := (args.get("start")?.as_num() else 0.0).to_int()
             hi := (args.get("end")?.as_num() else -1.0).to_int()
             file := args.text("file", "")
             part := read_part(
                 archive,
+                c.a,
                 file,
                 lo,
                 if hi < 0 then lo + SERVE_CAP else hi.min(lo + SERVE_CAP),
@@ -1066,8 +1267,10 @@ fn call_tool(name str, args Json) str ! CloveError | fs.IoError
         "clove_grep" =>
             pat := args.text("pattern", "")
             max := (args.get("max")?.as_num() else 200.0).to_int()
-            r := run_grep(
+            r := grep_in(
                 archive,
+                c.a,
+                c.tl,
                 pat,
                 args.flag("ignore_case", false),
                 args.flag("binary", false),
@@ -1082,6 +1285,7 @@ fn reply(id str, body str)
 
 ## MCP over stdio: one JSON-RPC message per line.
 fn cmd_serve()
+    mut cache := no_cache()
     while true
         line := io.read_line() else break
         if line.trim() == ""
@@ -1104,7 +1308,7 @@ fn cmd_serve()
             "tools/call" =>
                 params := msg.get("params") else Json.Obj([])
                 args := params.get("arguments") else Json.Obj([])
-                out := call_tool(params.text("name", ""), args) else err
+                out := call_tool(params.text("name", ""), args, mut cache) else err
                     reply(
                         id,
                         "\"result\": \{\"content\": [\{\"type\": \"text\", \"text\": {js("{err}")}}], \"isError\": true}",
@@ -1370,6 +1574,8 @@ fn same_file(a str, b str) bool ! fs.IoError
     assert(a.offs.len() < 20)
     r := run_grep(arc, "needle", false, false, 100, "")?
     assert_eq(r.hits.len(), 20)
+    # each shared block is decoded once, not once per file
+    assert(r.decoded <= a.offs.len())
     for h in r.hits
         k := h.file.slice(h.file.len() - 6, h.file.len() - 4).to_int() else 99
         assert_eq(h.line, k + 1)
@@ -1377,7 +1583,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     cmd_extract(arc, "{root}/out")?
     for k in 0..20
         assert(same_file("{root}/in/f{k:0>2}.txt", "{root}/out/{root}/in/f{k:0>2}.txt")?)
-    one := read_part(arc, "{root}/in/f07.txt", 7, 20)?
+    one := read_part(arc, load_archive(arc)?, "{root}/in/f07.txt", 7, 20)?
     assert_eq(one.text(), fs.read_text("{root}/in/f07.txt")?.slice(7, 20))
 
 @needs(fs) @test fn range_reads_at_block_boundaries()
