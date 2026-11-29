@@ -54,7 +54,7 @@ all decode the index); stored when neither shrinks it. A packed index may expand
 which bounds what a damaged length can make a reader allocate; every field is range-checked and the
 CRC covers the whole index, so a damaged archive gives `clove.format`, never a trap.
 
-Blocks (default 1 MB for fast, 4 MB for max) are independent, so `a`, `x`, `t` and `read` work one block per
+Blocks (default 1 MB for fast and lz, 4 MB for opt and max) are independent, so `a`, `x`, `t` and `read` work one block per
 core with `par for`, reading only the bytes they need, and `read FILE --range A:B` decodes only the blocks it needs.
 A block of bytes that look incompressible (random, already compressed) is stored without going
 through an engine (`probe/probe.ail`). A symbolic link is stored as
