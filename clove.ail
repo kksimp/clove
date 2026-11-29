@@ -830,7 +830,8 @@ struct Item
 ## sticky bits are dropped, as tar does for a user who is not root.
 MODE_MASK := 511
 
-## One entry to add: a directory, a file, or a link (its bytes are its target).
+## One entry to add: a directory, a file, or a link (its bytes are its target). A
+## file's mode is read later, with its bytes, by `read_chunks`.
 fn item(p str, kind int, size int, mtime int) Item ! fs.IoError
     mut it := Item(
         path: p,
@@ -844,7 +845,7 @@ fn item(p str, kind int, size int, mtime int) Item ! fs.IoError
     if kind == 2
         it.target = fs.read_link(p)?
         it.size = it.target.to_bytes().len()
-    else
+    elif kind == 1
         it.mode = fs.mode(p)?.bit_and(MODE_MASK)
     it
 
@@ -992,6 +993,144 @@ fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
             self.flush(false)?
     nl
 
+## The entry of a directory, a link (its bytes are its target) or a file read in
+## order: pieces that never cross a batch boundary, a whole batch at once when one is
+## left and the writer is empty (it goes to `pack` with no copy).
+fn add_item(mut w Writer, it Item, say int) FileEnt ! CloveError | fs.IoError
+    mut f := FileEnt(
+        name: it.name,
+        kind: it.kind,
+        size: it.size,
+        off: w.pos,
+        mode: it.mode,
+        mtime: it.mtime,
+        nl0: if w.pos % w.bsize == 0 then 0 else w.nl_run,
+        nls: 0,
+    )
+    if it.kind == 2
+        f.nls = w.add(it.target.to_bytes(), 0)?
+    elif it.kind == 0
+        bsize := w.bsize
+        f.mode = fs.mode(it.path)?.bit_and(MODE_MASK)
+        mut done := 0
+        mut kind := 0
+        while done < it.size
+            whole := w.buf.len() == 0 and it.size - done >= w.batch()
+            want := if whole then w.batch() else bsize.min(w.room())
+            piece := fs.read_range(it.path, done, want)?
+            if piece.len() == 0
+                return Usage(text: "{it.path} shrank while being read")
+            if done == 0
+                # The kind comes from the file's first block, whatever the piece size.
+                mut head := piece
+                if piece.len() < bsize.min(it.size)
+                    head = fs.read_range(it.path, 0, bsize)?
+                kind = exe.detect(if head.len() > bsize then head[0..bsize] else head)
+            f.nls += w.add(piece, kind)?
+            done += piece.len()
+        if say == SAY_TEXT
+            print("{it.path}  {it.size}")
+    f
+
+## Feeds the files of chunks `lo..hi` (read into `cur`) to the writer, with the links
+## between them; returns the position of the next item.
+fn feed_load(
+    mut w Writer,
+    mut ents List[FileEnt],
+    items List[Item],
+    cur Loaded,
+    citem List[int],
+    lo int,
+    hi int,
+    say int,
+) int ! CloveError | fs.IoError
+    mut next_item := citem[lo]
+    for c in lo..hi
+        k := citem[c]
+        while next_item < k
+            ents.push(add_item(mut w, items[next_item], say)?)
+            next_item += 1
+        it := items[k]
+        mut data := cur.datas[c - lo]
+        if data.len() < it.size
+            # A failed or short read, again in order: its error, or the file shrank.
+            data = fs.read_range(it.path, 0, it.size)?
+            if data.len() < it.size
+                return Usage(text: "{it.path} shrank while being read")
+        mut mode := cur.modes[c - lo]
+        if mode < 0
+            mode = fs.mode(it.path)?
+        mut f := FileEnt(
+            name: it.name,
+            kind: 0,
+            size: it.size,
+            off: w.pos,
+            mode: mode.bit_and(MODE_MASK),
+            mtime: it.mtime,
+            nl0: if w.pos % w.bsize == 0 then 0 else w.nl_run,
+            nls: 0,
+        )
+        # A file of at most one block: its kind comes from all of it.
+        f.nls = feed(mut w, data, exe.detect(data))?
+        if say == SAY_TEXT
+            print("{it.path}  {it.size}")
+        ents.push(f)
+        next_item = k + 1
+    next_item
+
+## What a read task brings back: the bytes of each chunk (shorter than asked when the
+## read failed), and the mode of each file whose first chunk it is (-1 otherwise, or
+## when it failed).
+struct Loaded
+    datas List[bytes]
+    modes List[int]
+
+## Reads chunks `lo..hi` (bytes `ats[j]..ats[j] + lens[j]` of `paths[j]`, and the mode
+## where `ats[j]` is 0), splitting the range over `width` tasks as `put_range` does.
+fn read_chunks(paths List[str], ats List[int], lens List[int], lo int, hi int, width int) Loaded
+    if width <= 1 or hi - lo < 2
+        mut ds := List[bytes]()
+        mut ms := List[int]()
+        for j in lo..hi
+            mut m := -1
+            if ats[j] == 0
+                m = fs.mode(paths[j]) else -1
+            ms.push(m)
+            mut d := b""
+            if lens[j] > 0
+                d = fs.read_range(paths[j], ats[j], lens[j]) else b""
+            ds.push(d)
+        return Loaded(datas: ds, modes: ms)
+    mid := lo + (hi - lo) / 2
+    h := spawn read_chunks(paths, ats, lens, lo, mid, width / 2)
+    right := read_chunks(paths, ats, lens, mid, hi, width - width / 2)
+    mut l := h.wait() else Loaded(datas: [b"" for _ in lo..mid], modes: [-1 for _ in lo..mid])
+    l.datas.extend(right.datas)
+    l.modes.extend(right.modes)
+    l
+
+## Reads load `li` of the plan (chunks `starts[li]..starts[li + 1]`); an empty `Loaded`
+## past the last load.
+fn read_load(paths List[str], ats List[int], lens List[int], starts List[int], li int) Loaded
+    if li + 1 >= starts.len()
+        return Loaded(datas: [], modes: [])
+    lo := starts[li]
+    hi := starts[li + 1]
+    read_chunks(paths[lo..hi], ats[lo..hi], lens[lo..hi], 0, hi - lo, io_width(hi - lo))
+
+## Feeds one chunk to the writer in pieces that end at the batch boundary; returns its
+## newlines. A whole batch into an empty writer goes to `pack` with no copy.
+fn feed(mut w Writer, data bytes, kind int) int ! fs.IoError
+    if w.buf.len() == 0 and data.len() == w.batch()
+        return w.add(data, kind)?
+    mut nl := 0
+    mut d := 0
+    while d < data.len()
+        e := (d + w.room()).min(data.len())
+        nl += w.add(if d == 0 and e == data.len() then data else data[d..e], kind)?
+        d = e
+    nl
+
 ## What `a`, `x` and `t` print: a line per file and a total (text), one summary object
 ## (--json), or nothing on success (-q).
 SAY_TEXT := 0
@@ -1032,43 +1171,84 @@ fn cmd_add(
         engines: [],
         index: [],
     )
+    # The read plan: files that fit one block are read ahead, a load (at most one batch
+    # of bytes, no bigger file inside) at a time; load k + 1 is read by tasks on all
+    # cores while load k is fed to the writer, so two loads live at most and the stream
+    # is the one reading in order gives. Bigger files are read in order between loads,
+    # with no task running: at the AIL pin a task alive during their `pack` regions
+    # makes those regions run on fewer cores (a 40 MB file added 2x slower).
+    batch := w.batch()
+    mut cpaths := List[str]()
+    mut citem := List[int]()
+    mut clens := List[int]()
+    mut starts := [0]
+    mut fill := 0
+    for k in 0..items.len()
+        it := items[k]
+        if it.kind == 0 and it.size > bsize and fill > 0
+            starts.push(cpaths.len())
+            fill = 0
+        if it.kind == 0 and it.size <= bsize
+            if fill > 0 and fill + it.size > batch
+                starts.push(cpaths.len())
+                fill = 0
+            cpaths.push(it.path)
+            citem.push(k)
+            clens.push(it.size)
+            fill += it.size
+    if cpaths.len() > starts[starts.len() - 1]
+        starts.push(cpaths.len())
+    cats := [0 for _ in cpaths]
     mut ents := List[FileEnt]()
-    for it in items
-        nl0 := if w.pos % bsize == 0 then 0 else w.nl_run
-        mut f := FileEnt(
-            name: it.name,
-            kind: it.kind,
-            size: it.size,
-            off: w.pos,
-            mode: it.mode,
-            mtime: it.mtime,
-            nl0: nl0,
-            nls: 0,
-        )
-        if it.kind == 2
-            f.nls = w.add(it.target.to_bytes(), 0)?
-        elif it.kind == 0
-            mut done := 0
-            mut kind := 0
-            while done < it.size
-                # A whole batch when one is left and the writer is empty (it goes to `pack`
-                # with no copy); else a block at most, never past the end of the batch.
-                whole := w.buf.len() == 0 and it.size - done >= w.batch()
-                want := if whole then w.batch() else bsize.min(w.room())
-                piece := fs.read_range(it.path, done, want)?
-                if piece.len() == 0
-                    return Usage(text: "{it.path} shrank while being read")
-                if done == 0
-                    # The kind comes from the file's first block, whatever the piece size.
-                    mut head := piece
-                    if piece.len() < bsize.min(it.size)
-                        head = fs.read_range(it.path, 0, bsize)?
-                    kind = exe.detect(if head.len() > bsize then head[0..bsize] else head)
-                f.nls += w.add(piece, kind)?
-                done += piece.len()
-            if say == SAY_TEXT
-                print("{it.path}  {it.size}")
-        ents.push(f)
+    mut next_item := 0
+    mut cur := Loaded(datas: [], modes: [])
+    for li in 0..starts.len() - 1
+        # The entries before this load: directories, links and bigger files.
+        while next_item < citem[starts[li]]
+            ents.push(add_item(mut w, items[next_item], say)?)
+            next_item += 1
+        if li == 0
+            cur = read_load(cpaths, cats, clens, starts, 0)
+        mut big := false
+        if li + 2 < starts.len()
+            for k in citem[starts[li + 1] - 1]..citem[starts[li + 1]]
+                if items[k].kind == 0 and items[k].size > bsize
+                    big = true
+        if li + 2 < starts.len() and not big
+            # No bigger file before the next load: read it meanwhile.
+            h := spawn read_load(cpaths, cats, clens, starts, li + 1)
+            next_item = feed_load(
+                mut w,
+                mut ents,
+                items,
+                cur,
+                citem,
+                starts[li],
+                starts[li + 1],
+                say,
+            )?
+            cur = h.wait() else read_load(cpaths, cats, clens, starts, li + 1)
+        else
+            next_item = feed_load(
+                mut w,
+                mut ents,
+                items,
+                cur,
+                citem,
+                starts[li],
+                starts[li + 1],
+                say,
+            )?
+            if li + 2 < starts.len()
+                cur = Loaded(datas: [], modes: [])
+                # Read after the entries between the loads are added, in order.
+                while next_item < citem[starts[li + 1]]
+                    ents.push(add_item(mut w, items[next_item], say)?)
+                    next_item += 1
+                cur = read_load(cpaths, cats, clens, starts, li + 1)
+    while next_item < items.len()
+        ents.push(add_item(mut w, items[next_item], say)?)
+        next_item += 1
     w.flush(true)?
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
     # Copy the packed blocks after the header a batch at a time, so memory does not grow
@@ -1093,20 +1273,31 @@ fn cmd_add(
 fn dest_of(dir str, name str) str
     if dir == "." then name else "{dir}/{name}"
 
-## Writes the bytes of block `i` to the files they belong to; `fi` is the first file
-## not yet finished and comes back advanced.
-fn spill(a Archive, i int, blk bytes, dir str, fi0 int) int ! fs.IoError
-    bs := i * a.bsize
+## Writes the bytes of block `i` to the files they belong to. `files` are the index
+## from entry `base` on, `fi` (an index position) the first file not yet finished; it
+## comes back advanced. Files with `alone[k - base]` 1 lie in one block and are written
+## by `put_all` instead.
+fn spill(
+    files List[FileEnt],
+    dests List[str],
+    alone List[int],
+    base int,
+    bsize int,
+    i int,
+    blk bytes,
+    fi0 int,
+) int ! fs.IoError
+    bs := i * bsize
     be := bs + blk.len()
     mut fi := fi0
     mut k := fi
-    while k < a.files.len() and a.files[k].off < be
-        f := a.files[k]
-        if f.kind == 0 and f.size > 0 and f.off + f.size > bs
+    while k - base < files.len() and files[k - base].off < be
+        f := files[k - base]
+        if f.kind == 0 and f.size > 0 and f.off + f.size > bs and alone[k - base] == 0
             lo := f.off.max(bs)
             hi := (f.off + f.size).min(be)
             piece := if lo == bs and hi == be then blk else blk[lo - bs..hi - bs]
-            dest := dest_of(dir, f.name)
+            dest := dests[k - base]
             if lo == f.off
                 fs.write_bytes(dest, piece)?
             else
@@ -1127,6 +1318,180 @@ fn gather_links(a Archive, i int, blk bytes, links List[int], mut targets List[L
             lo := f.off.max(bs)
             hi := (f.off + f.size).min(be)
             targets[j].extend(blk[lo - bs..hi - bs].to_list())
+
+## The mode and modified time of an extracted file or directory. `keep` is the mode a
+## file made in this run already has (-1 when not known): then no `chmod` is needed.
+fn set_attrs(dest str, mode int, mtime int, keep int) ! fs.IoError
+    if mode != 0 and mode.bit_and(MODE_MASK) != keep
+        fs.set_mode(dest, mode.bit_and(MODE_MASK))?
+    if mtime != 0
+        fs.set_modified(dest, mtime)?
+
+## One whole file: its bytes, then its mode and time. 1 when done.
+fn put_file(dest str, piece bytes, mode int, mtime int, keep int) int ! fs.IoError
+    fs.write_bytes(dest, piece)?
+    set_attrs(dest, mode, mtime, keep)?
+    1
+
+## Writes files `lo..hi` of the lists, splitting the range over `width` tasks; 1 for
+## each file written, 0 for each that failed. File system calls cannot go in a `par for`
+## (conc.par.2), so the halves go to spawned tasks (conc.task.1).
+fn put_range(
+    dests List[str],
+    pieces List[bytes],
+    modes List[int],
+    mtimes List[int],
+    keep int,
+    lo int,
+    hi int,
+    width int,
+) List[int]
+    if width <= 1 or hi - lo < 2
+        mut ok := List[int]()
+        for j in lo..hi
+            r := put_file(dests[j], pieces[j], modes[j], mtimes[j], keep) else 0
+            ok.push(r)
+        return ok
+    mid := lo + (hi - lo) / 2
+    h := spawn put_range(dests, pieces, modes, mtimes, keep, lo, mid, width / 2)
+    right := put_range(dests, pieces, modes, mtimes, keep, mid, hi, width - width / 2)
+    mut ok := h.wait() else [0 for _ in lo..mid]
+    ok.extend(right)
+    ok
+
+## Tasks for `n` independent file system calls: one per thread, none for a few calls.
+fn io_width(n int) int
+    if n < 16 then 1 else task.threads().min(n / 8).max(1)
+
+## Writes files `ks` (positions in `files`) on all cores: file `ks[j]` is bytes
+## `starts[j]..` of `blocks[bis[j]]`. Files are independent, so each is written, given
+## its mode and given its time by one task. A file that failed is written again in
+## order, so its error is the one an in-order run gives.
+fn put_all(
+    files List[FileEnt],
+    dests List[str],
+    ks List[int],
+    blocks List[bytes],
+    bis List[int],
+    starts List[int],
+    keep int,
+) ! fs.IoError
+    m := ks.len()
+    ds := [dests[k] for k in ks]
+    ms := [files[k].mode for k in ks]
+    ts := [files[k].mtime for k in ks]
+    mut ps := List[bytes]()
+    for j in 0..m
+        ps.push(blocks[bis[j]][starts[j]..starts[j] + files[ks[j]].size])
+    ok := put_range(ds, ps, ms, ts, keep, 0, m, io_width(m))
+    for j in 0..m
+        if ok[j] == 0
+            put_file(ds[j], ps[j], ms[j], ts[j], keep)?
+
+## Writes the decoded blocks `lo..hi` of a batch: the one-block files `ks` on all cores
+## (see `put_all`), then the pieces of files that span blocks, in order. `files`,
+## `dests` and `alone` start at index position `base`; returns the first file not yet
+## finished. It runs as a task while the next batch decodes.
+fn write_batch(
+    files List[FileEnt],
+    dests List[str],
+    alone List[int],
+    base int,
+    bsize int,
+    ks List[int],
+    blocks List[bytes],
+    bis List[int],
+    starts List[int],
+    keep int,
+    lo int,
+    hi int,
+    fi0 int,
+) int ! fs.IoError
+    put_all(files, dests, ks, blocks, bis, starts, keep)?
+    mut fi := fi0
+    for i in lo..hi
+        fi = spill(files, dests, alone, base, bsize, i, blocks[i - lo], fi)?
+    fi
+
+## The directory part of `p` ("" for a bare name).
+fn parent_of(p str) str
+    parts := p.split("/")
+    if parts.len() > 1 then parts[0..parts.len() - 1].join("/") else ""
+
+## Makes every directory the archive needs: its directory entries and the parents of
+## its other entries. `fs.make_dir` makes missing parents itself (one `mkdir` per path
+## part), so only directories that are no other's parent are asked for, on all cores;
+## concurrent calls that meet at a shared parent are safe (an existing directory is
+## no failure).
+fn make_dirs(dests List[str], kinds List[int]) ! fs.IoError
+    mut need := Set[str]()
+    mut order := List[str]()
+    for k in 0..dests.len()
+        d := if kinds[k] == 1 then dests[k] else parent_of(dests[k])
+        if d != "" and not need.contains(d)
+            need.add(d)
+            order.push(d)
+    mut inner := Set[str]()
+    for d in order
+        mut p := parent_of(d)
+        while p != "" and not inner.contains(p)
+            inner.add(p)
+            p = parent_of(p)
+    mut leaves := List[str]()
+    for d in order
+        if not inner.contains(d)
+            leaves.push(d)
+    ok := dirs_range(leaves, 0, leaves.len(), io_width(leaves.len()))
+    for j in 0..leaves.len()
+        if ok[j] == 0
+            fs.make_dir(leaves[j])?
+
+## `fs.make_dir` for `ds[lo..hi]` over `width` tasks, as `put_range`.
+fn dirs_range(ds List[str], lo int, hi int, width int) List[int]
+    if width <= 1 or hi - lo < 2
+        mut ok := List[int]()
+        for j in lo..hi
+            r := made_dir(ds[j]) else 0
+            ok.push(r)
+        return ok
+    mid := lo + (hi - lo) / 2
+    h := spawn dirs_range(ds, lo, mid, width / 2)
+    right := dirs_range(ds, mid, hi, width - width / 2)
+    mut ok := h.wait() else [0 for _ in lo..mid]
+    ok.extend(right)
+    ok
+
+fn made_dir(d str) int ! fs.IoError
+    fs.make_dir(d)?
+    1
+
+## After every file is written: the links, then the modes and modified times not yet
+## set (directories last, so the files written into them do not move their times).
+## Links come last of all writes, so no file is ever written through one; a link that
+## cannot be made (one of that name exists, or the platform refuses) is reported and
+## skipped. `done[k]` is 1 for files `put_all` finished.
+fn finish_par(
+    a Archive,
+    dests List[str],
+    links List[int],
+    targets List[List[u8]],
+    done List[int],
+    keep int,
+) ! fs.IoError
+    for j in 0..links.len()
+        f := a.files[links[j]]
+        dest := dests[links[j]]
+        target := bytes.from_list(targets[j]).to_str() else ""
+        fs.symlink(target, dest) else err
+            io.eprint("clove: {f.name}: could not make the link to {target}")
+    for k in 0..a.files.len()
+        f := a.files[k]
+        if f.kind == 0 and done[k] == 0
+            set_attrs(dests[k], f.mode, f.mtime, keep)?
+    for k in 0..a.files.len()
+        f := a.files[a.files.len() - 1 - k]
+        if f.kind == 1
+            set_attrs(dests[a.files.len() - 1 - k], f.mode, f.mtime, -1)?
 
 ## After every file is written: the links, then modes and modified times (directories
 ## last, so the files written into them do not move their times). Links come last of
@@ -1155,46 +1520,125 @@ fn finish(a Archive, dir str, links List[int], targets List[List[u8]]) ! fs.IoEr
             if f.mtime != 0
                 fs.set_modified(dest, f.mtime)?
 
+## Extracts into `dir`. A file that lies in one block (most files of a tree of small
+## files) is written, given its mode and given its time in one task, on all cores, as
+## soon as its batch is decoded; a file spanning blocks is written piece by piece in
+## order. An archive that names one path twice is written all in order, so the last
+## entry wins as before.
 fn cmd_extract(archive str, dir str, say int) ! CloveError | fs.IoError
     t0 := time.now_ms()
     a := load_archive(archive)?
     for f in a.files
         if not safe(f.name)
             return Bad(why: "unsafe name {f.name}")
-    # Each directory is made once: `make_dir` tries every parent of its path, so calling
-    # it for each file's parent cost several system calls per file.
-    mut made := Set[str]()
-    for f in a.files
-        dest := dest_of(dir, f.name)
-        if f.kind == 1
-            if not made.contains(dest)
-                fs.make_dir(dest)?
-                made.add(dest)
-        else
-            parts := dest.split("/")
-            if parts.len() > 1
-                parent := parts[0..parts.len() - 1].join("/")
-                if not made.contains(parent)
-                    fs.make_dir(parent)?
-                    made.add(parent)
-            if f.size == 0 and f.kind == 0
-                fs.write_bytes(dest, b"")?
+    n := a.files.len()
+    dests := [dest_of(dir, f.name) for f in a.files]
+    kinds := [f.kind for f in a.files]
+    mut seen := Set[str]()
+    mut twice := false
+    for d in dests
+        if seen.contains(d)
+            twice = true
+        seen.add(d)
+    fresh := dir != "." and n > 0 and not fs.exists(dir)
+    make_dirs(dests, kinds)?
+    # A file this run makes in a directory this run made gets mode 0o666 less the
+    # umask, the same as a new directory's 0o777 less the umask without its x bits.
+    keep := if fresh and not twice then fs.mode(dir)?.bit_and(438) else -1
+    # `alone[k]`: file k lies in one block and is written by `put_all`.
+    mut alone := [0 for _ in 0..n]
+    mut empties := List[int]()
+    for k in 0..n
+        f := a.files[k]
+        if f.kind == 0 and not twice
+            if f.size == 0
+                empties.push(k)
+                alone[k] = 1
+            elif first_block(f, a.bsize) + 1 == end_block(f, a.bsize)
+                alone[k] = 1
+        elif f.kind == 0 and f.size == 0
+            fs.write_bytes(dests[k], b"")?
+    zeros := [0 for _ in empties]
+    put_all(a.files, dests, empties, [b""], zeros, zeros, keep)?
     mut links := List[int]()
-    for k in 0..a.files.len()
+    for k in 0..n
         if a.files[k].kind == 2
             links.push(k)
     mut targets := [List[u8]() for _ in 0..links.len()]
+    nb := a.offs.len()
     mut fi := 0
+    mut fj := 0
     mut lo := 0
-    while lo < a.offs.len()
-        hi := (lo + decode_batch()).min(a.offs.len())
-        out := batch_decode(archive, a, lo, hi, true)?
+    mut hi := decode_batch().min(nb)
+    mut cur := if nb > 0 then batch_decode(archive, a, 0, hi, true)?.blocks else []
+    # Batch k's files are written by a task while batch k + 1 decodes: two batches
+    # live at most. A decode error waits for the writes first, then is raised by
+    # decoding again, so errors come in the order an in-order run gives.
+    while lo < nb
+        # The files that overlap this batch, and the one-block files among them.
+        end := hi * a.bsize
+        mut ks := List[int]()
+        mut bis := List[int]()
+        mut starts := List[int]()
+        while fj < n and a.files[fj].off < end
+            f := a.files[fj]
+            if alone[fj] == 1 and f.size > 0
+                b := f.off / a.bsize
+                ks.push(fj - fi)
+                bis.push(b - lo)
+                starts.push(f.off - b * a.bsize)
+            fj += 1
         for i in lo..hi
-            fi = spill(a, i, out.blocks[i - lo], dir, fi)?
             if links.len() > 0
-                gather_links(a, i, out.blocks[i - lo], links, mut targets)
-        lo = hi
-    finish(a, dir, links, targets)?
+                gather_links(a, i, cur[i - lo], links, mut targets)
+        h := spawn write_batch(
+            a.files[fi..fj],
+            dests[fi..fj],
+            alone[fi..fj],
+            fi,
+            a.bsize,
+            ks,
+            cur,
+            bis,
+            starts,
+            keep,
+            lo,
+            hi,
+            fi,
+        )
+        nlo := hi
+        nhi := (nlo + decode_batch()).min(nb)
+        mut next := List[bytes]()
+        mut failed := false
+        if nlo < nb
+            d := batch_decode(archive, a, nlo, nhi, true) else Decoded(blocks: [], ok: [])
+            failed = d.blocks.len() == 0
+            next = d.blocks
+        mut r := h.wait() else -1
+        if r < 0
+            # Write the batch again in order: this raises its first error.
+            r = write_batch(
+                a.files[fi..fj],
+                dests[fi..fj],
+                alone[fi..fj],
+                fi,
+                a.bsize,
+                ks,
+                cur,
+                bis,
+                starts,
+                keep,
+                lo,
+                hi,
+                fi,
+            )?
+        fi = r
+        if failed
+            batch_decode(archive, a, nlo, nhi, true)?
+        cur = next
+        lo = nlo
+        hi = nhi
+    finish_par(a, dests, links, targets, alone, keep)?
     if say == SAY_TEXT
         for f in a.files
             print("{f.name}")
@@ -2732,6 +3176,54 @@ fn same_file(a str, b str) bool ! fs.IoError
         assert_eq(a.engines[0].shr(4), 1)
         cmd_extract(arc, "{root}/out{engine}", SAY_QUIET)?
         assert(same_file("{root}/prog", "{root}/out{engine}/{root}/prog")?)
+
+@needs(fs) @test fn many_files_same_archive_at_any_thread_count()
+    root := "{TEST_DIR}/many"
+    for d in 0..7
+        for i in 0..60
+            n := (d * 61 + i * 37) % 3000
+            fs.make_dir("{root}/in/d{d}")?
+            fs.write_bytes("{root}/in/d{d}/f{i}.txt", test_bytes(n, d * 100 + i))?
+    fs.write_bytes("{root}/in/d3/big.bin", test_bytes(90000, 5))?
+    fs.set_mode("{root}/in/d2/f5.txt", 448)?
+    fs.set_modified("{root}/in/d2/f5.txt", 1500000000000)?
+    was := task.threads()
+    mut arcs := List[str]()
+    for t in [1, 2, 4]
+        task.set_threads(t)
+        arc := "{root}/t{t}.clove"
+        cmd_add(arc, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
+        arcs.push(arc)
+        cmd_extract(arc, "{root}/out{t}", SAY_QUIET)?
+        o := "{root}/out{t}/{root}/in"
+        assert(same_file("{root}/in/d3/big.bin", "{o}/d3/big.bin")?)
+        assert(same_file("{root}/in/d6/f59.txt", "{o}/d6/f59.txt")?)
+        assert_eq(fs.mode("{o}/d2/f5.txt")?.bit_and(511), 448)
+        assert_eq(fs.metadata("{o}/d2/f5.txt")?.modified_ms, 1500000000000)
+    task.set_threads(was)
+    assert(same_file(arcs[0], arcs[1])?)
+    assert(same_file(arcs[0], arcs[2])?)
+
+@needs(fs) @test fn extract_over_a_tree_and_twice_named_paths()
+    root := "{TEST_DIR}/over"
+    fs.make_dir("{root}/in")?
+    fs.write_text("{root}/in/a.txt", "one\n")?
+    fs.set_mode("{root}/in/a.txt", 420)?
+    arc := "{root}/t.clove"
+    # The same directory twice: the archive names every path twice.
+    cmd_add(arc, ["{root}/in", "{root}/in"], 4096, 4, [], SAY_QUIET)?
+    cmd_extract(arc, "{root}/out", SAY_QUIET)?
+    o := "{root}/out/{root}/in"
+    assert_eq(fs.read_text("{o}/a.txt")?, "one\n")
+    # Into a tree that exists, a file whose mode changed gets the archive's mode back.
+    fs.set_mode("{o}/a.txt", 384)?
+    cmd_extract(arc, "{root}/out", SAY_QUIET)?
+    assert_eq(fs.mode("{o}/a.txt")?.bit_and(511), 420)
+    arc2 := "{root}/t2.clove"
+    cmd_add(arc2, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
+    fs.set_mode("{o}/a.txt", 384)?
+    cmd_extract(arc2, "{root}/out", SAY_QUIET)?
+    assert_eq(fs.mode("{o}/a.txt")?.bit_and(511), 420)
 
 ## A tree for the in-place tests: several multi-block files, an executable, times and a link.
 fn inplace_tree(root str) bool ! fs.IoError
