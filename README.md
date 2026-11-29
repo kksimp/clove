@@ -67,9 +67,10 @@ then:      u32 trailer length (this word and the magic included) | "CLX2"
 ```
 
 A binary block (one holding a NUL byte) has k 0 and no filter bytes: its trigrams would fill any
-filter, so it would cost 4 KB and rule nothing out. `grep -a` scans such blocks. An archive of at
-most two blocks has k 0 on every block: `grep` decodes each block at most once, so on so few
-blocks the filter would only cost bytes (a 10 KB text file's archive is about 1 KB smaller).
+filter, so it would cost 4 KB and rule nothing out. `grep -a` scans such blocks. An archive whose
+stream is at most 256 KB has k 0 on every block: `grep` decodes each block at most once and
+decoding so little takes about a millisecond, so the filter would only cost bytes (a 10 KB text
+file's archive is about 1 KB smaller).
 
 A trigram is folded to ASCII lower case, hashed to 15 bits, and set in the block's filter, which is
 folded in half while under 30% full. A block's filter also holds the trigrams that start in its
