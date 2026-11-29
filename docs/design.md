@@ -13,7 +13,8 @@
 | 4 KB-aligned blocks | planned, not built |
 | Shared learned prior | planned, not built |
 | Per-block automatic engine choice | planned (the engine byte exists; the writer uses `-m`) |
-| Executable filters and instruction contexts; deflate-inside recompression | planned |
+| Executable filters (chosen per block from content) and delta filter for sampled data | implemented |
+| Wider instruction conversions (jcc, RIP-relative, ADRP); deflate-inside recompression | planned |
 
 Everything below "The design" describes the target; the table says what exists.
 

@@ -6,7 +6,8 @@
 
 MINLEN := 4
 MAXLEN := 273
-HSIZE := 262144
+HSIZE := 1048576
+HMASK := 1048575
 BMASK := 1048575
 TOP := 16777216
 
@@ -176,13 +177,20 @@ fn hash4(d List[u8], pos int) int
         + d[pos + 1].to_int().shl(8)
         + d[pos + 2].to_int().shl(16)
         + d[pos + 3].to_int().shl(24)
-    (v * 789008181).shr(20).bit_and(262143)
+    (v * 789008181).shr(20).bit_and(HMASK)
 
-fn ins(mut head List[int], mut prev List[int], d List[u8], pos int, n int)
+fn ins(mut head List[u32], mut prev List[u32], d List[u8], pos int, n int)
     if pos + MINLEN <= n
         h := hash4(d, pos)
         prev[pos] = head[h]
-        head[h] = pos + 1
+        head[h] = (pos + 1).to_u32()
+
+## The match length at `a` and `b` from `l` bytes already known equal, up to `limit`.
+fn match_from(d List[u8], a int, b int, l int, limit int) int
+    mut k := l
+    while k < limit and d[a + k] == d[b + k]
+        k += 1
+    k
 
 fn match_len(d List[u8], a int, b int, limit int) int
     mut k := 0
@@ -190,14 +198,15 @@ fn match_len(d List[u8], a int, b int, limit int) int
         k += 1
     k
 
-## The longest earlier match for `pos`: (length, distance - 1), length 0 if none.
-fn find(d List[u8], prev List[int], head List[int], pos int, n int, depth int)(int, int)
+## The longest earlier match for `pos`, packed as (distance - 1) * 512 + length,
+## length 0 if none. An int, not a tuple: a tuple result is a heap object per call.
+fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int) int
     if pos + MINLEN > n
-        return (0, 0)
+        return 0
     limit := MAXLEN.min(n - pos)
     mut best := 0
     mut bd := 0
-    mut cand := head[hash4(d, pos)]
+    mut cand := head[hash4(d, pos)].to_int()
     mut tries := depth
     while cand > 0 and tries > 0
         c := cand - 1
@@ -208,9 +217,9 @@ fn find(d List[u8], prev List[int], head List[int], pos int, n int, depth int)(i
                 bd = pos - c - 1
                 if l >= limit
                     break
-        cand = prev[c]
+        cand = prev[c].to_int()
         tries -= 1
-    (best, bd)
+    bd.shl(9) + best
 
 fn depth_of(level int) int
     if level <= 1
@@ -242,27 +251,34 @@ pub fn compress(d List[u8], level int) List[u8]
     depth := depth_of(level)
     lazy := level >= 3
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
-    mut head := [0 for _ in 0..HSIZE]
-    mut prev := [0 for _ in 0..n]
+    mut head := [(0).to_u32() for _ in 0..HSIZE]
+    mut prev := [(0).to_u32() for _ in 0..n]
     mut reps := [0, 0, 0, 0]
     mut pos := 0
     mut state := 0
     mut have := false
     mut l1 := 0
     mut d1 := 0
+    mut miss := 0
     while pos < n
         if not have
-            t := find(d, prev, head, pos, n, depth)
-            l1 = t.0
-            d1 = t.1
+            # after a long run of literals, search every 2nd and then every 4th position
+            if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
+                t := find(d, prev, head, pos, n, depth)
+                l1 = t.bit_and(511)
+                d1 = t.shr(9)
+            else
+                l1 = 0
         have = false
         ps := pos.bit_and(3)
         limit := MAXLEN.min(n - pos)
         mut ri := -1
         mut rl := 0
         for k in 0..4
-            if pos > reps[k]
-                l := match_len(d, pos - reps[k] - 1, pos, limit)
+            r := pos - reps[k] - 1
+            # a repeat needs 2 bytes: most positions fail the first two compares
+            if r >= 0 and limit >= 2 and d[r] == d[pos] and d[r + 1] == d[pos + 1]
+                l := match_from(d, r, pos, 2, limit)
                 if l > rl
                     rl = l
                     ri = k
@@ -286,13 +302,14 @@ pub fn compress(d List[u8], level int) List[u8]
                 ins(mut head, mut prev, d, pos + k, n)
             pos += rl
             state = after_rep(state)
+            miss = 0
             continue
         if l1 >= MINLEN
             if lazy and l1 < 32 and pos + 1 < n
                 t2 := find(d, prev, head, pos + 1, n, depth)
-                if t2.0 > l1 + 1
-                    l1 = t2.0
-                    d1 = t2.1
+                if t2.bit_and(511) > l1 + 1
+                    l1 = t2.bit_and(511)
+                    d1 = t2.shr(9)
                     have = true
             if not have
                 e.bit(IS_MATCH + state * 4 + ps, 1)
@@ -304,6 +321,7 @@ pub fn compress(d List[u8], level int) List[u8]
                 pos += l1
                 rep_push(mut reps, d1)
                 state = after_match(state)
+                miss = 0
                 continue
         mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
         if mb == d[pos].to_int()
@@ -313,12 +331,14 @@ pub fn compress(d List[u8], level int) List[u8]
             e.bit(IS_LONG + state * 4 + ps, 0)
             pos += 1
             state = after_short(state)
+            miss = 0
             continue
         e.bit(IS_MATCH + state * 4 + ps, 0)
         prevb := if pos > 0 then d[pos - 1].to_int() else 0
         e.lit(prevb, d[pos].to_int(), mb, state >= 7)
         pos += 1
         state = after_lit(state)
+        miss += 1
     for _ in 0..5
         e.shift_low()
     e.out
@@ -673,7 +693,7 @@ fn step_state(s int, mut nr List[int], j int, at int, code int) int
 ## Level 9's match finder (LZMA's bt4): each hash bucket roots a binary tree of
 ## earlier positions ordered by the bytes that follow them, so a search walks
 ## only candidates sharing the longest prefix so far. Each call inserts `pos`
-## (it becomes the bucket's root) and, when `want`, writes every longer match
+## (it becomes the bucket's root) and writes every longer match
 ## into cl/cd as (length, distance - 1) and returns how many. `cut` bounds the
 ## nodes visited. Positions are stored plus one so that 0 is "none".
 fn bhash(d List[u8], pos int) int
@@ -695,7 +715,6 @@ fn bt_find(
     pos int,
     limit int,
     cut int,
-    want bool,
     mut cl List[int],
     mut cd List[int],
 ) int
@@ -712,8 +731,8 @@ fn bt_find(
     k3 := hash3(d, pos)
     c3 := h3[k3].to_int() - 1
     h3[k3] = (pos + 1).to_u32()
-    if want and c3 >= 0 and d[c3] == d[pos] and d[c3 + 1] == d[pos + 1] and d[c3 + 2] == d[pos + 2]
-        best = match_len(d, c3, pos, limit)
+    if c3 >= 0 and d[c3] == d[pos] and d[c3 + 1] == d[pos + 1] and d[c3 + 2] == d[pos + 2]
+        best = match_from(d, c3, pos, 3, limit)
         cl[0] = best
         cd[0] = pos - c3 - 1
         nc = 1
@@ -721,10 +740,8 @@ fn bt_find(
     while cur > 0 and left > 0
         c := cur - 1
         left -= 1
-        mut l := len0.min(len1)
-        while l < limit and d[c + l] == d[pos + l]
-            l += 1
-        if want and l > best
+        l := match_from(d, c, pos, len0.min(len1), limit)
+        if l > best
             best = l
             cl[nc] = l
             cd[nc] = pos - c - 1
@@ -748,6 +765,49 @@ fn bt_find(
     son[ptr0] = (0).to_u32()
     son[ptr1] = (0).to_u32()
     nc
+
+## bt_find for a position inside a match taken whole: `pos` joins the tree and the
+## 3-byte table, nothing is recorded.
+fn bt_insert(
+    d List[u8],
+    mut bhead List[u32],
+    mut son List[u32],
+    mut h3 List[u32],
+    pos int,
+    limit int,
+    cut int,
+)
+    h := bhash(d, pos)
+    mut cur := bhead[h].to_int()
+    bhead[h] = (pos + 1).to_u32()
+    h3[hash3(d, pos)] = (pos + 1).to_u32()
+    mut ptr0 := 2 * pos + 1
+    mut ptr1 := 2 * pos
+    mut len0 := 0
+    mut len1 := 0
+    mut left := cut
+    while cur > 0 and left > 0
+        c := cur - 1
+        left -= 1
+        l := match_from(d, c, pos, len0.min(len1), limit)
+        if l >= GOOD
+            left = left.min(2)
+        if l >= limit
+            son[ptr1] = son[2 * c]
+            son[ptr0] = son[2 * c + 1]
+            return
+        if d[c + l] < d[pos + l]
+            son[ptr1] = cur.to_u32()
+            ptr1 = 2 * c + 1
+            cur = son[ptr1].to_int()
+            len1 = l
+        else
+            son[ptr0] = cur.to_u32()
+            ptr0 = 2 * c
+            cur = son[ptr0].to_int()
+            len0 = l
+    son[ptr0] = (0).to_u32()
+    son[ptr1] = (0).to_u32()
 
 ## Prices cost[at + ln] = c0 + lp[off + ln] for ln in lo..hi + 1, keeping the
 ## cheaper; a node packs its step as (code + 2) * 512 + length.
@@ -1002,7 +1062,6 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                     p0,
                     MAXLEN.min(n - p0),
                     depth,
-                    true,
                     mut cl,
                     mut cd,
                 )
@@ -1034,18 +1093,7 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                 for k in 1..ln
                     q := p0 + k
                     if q + MINLEN <= n
-                        nc = bt_find(
-                            d,
-                            mut bhead,
-                            mut son,
-                            mut h3,
-                            q,
-                            MAXLEN.min(n - q),
-                            skip,
-                            false,
-                            mut cl,
-                            mut cd,
-                        )
+                        bt_insert(d, mut bhead, mut son, mut h3, q, MAXLEN.min(n - q), skip)
                 fin = at + ln
                 at = fin
                 break
