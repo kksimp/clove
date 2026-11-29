@@ -12,13 +12,22 @@ fn cumul(cnt List[int]) List[int]
 ## order, stored from index T on (the transforms' offsets carry the T).
 fn etable(cnt List[int], cum List[int], l int) List[int]
     t := (1).shl(l)
-    tsym := spread(cnt, l)
-    mut cur := [x for x in cum]
+    m := t - 1
+    sy := syms(cnt)
+    inv := spread_inv(l)
+    mut cur := [t + x for x in cum]
     mut st := [0 for _ in 0..2 * t]
-    for u in 0..t
-        s := tsym[u]
-        st[t + cur[s]] = t + u
+    if sy.len() < t
+        # an unused alphabet (all counts 0): no symbol is ever looked up
+        return st
+    mut u := 0
+    mut i := 0
+    while u < t
+        s := sy[i]
+        st[cur[s]] = t + u
         cur[s] += 1
+        u += 1
+        i = (i + inv).bit_and(m)
     st
 
 ## FSE symbol transforms, one int per symbol: the bit-count delta * 2^32 (the state x emits
@@ -38,27 +47,48 @@ fn transforms(cnt List[int], cum List[int], l int) List[int]
     tt
 
 ## Length codes by v = len - MINLEN: literal/length symbol + extra count * 512 + extra value * 8192.
+## Built a code at a time: code c covers v from len_base(c) to the next code's base.
 fn len_table() List[int]
+    n := MAXLEN - MINLEN + 1
     mut lt := List[int]()
-    mut v := 0
-    while v < MAXLEN - MINLEN + 1
-        c := len_code(v)
-        lt.push(257 + c + len_extra(c).shl(9) + (v - len_base(c)).shl(13))
-        v += 1
+    mut c := 0
+    while lt.len() < n
+        b := len_base(c)
+        ex := len_extra(c)
+        pre := 257 + c + ex.shl(9) - b.shl(13)
+        hi := (b + (1).shl(ex)).min(n)
+        mut v := b
+        while v < hi
+            lt.push(pre + v.shl(13))
+            v += 1
+        c += 1
     lt
 
 ## Distance slots, packed slot + extra count * 64 + base * 2048: entry d for d <= 1024, else
-## entry 1025 + (d - 1) / 256 (above 512 a slot covers whole 256-blocks of d - 1).
-fn enc_dist_table() List[int]
+## entry 1025 + (d - 1) / 256 (above 512 a slot covers whole 256-blocks of d - 1). Only the
+## entries for distances up to `maxd` are built (a block's distances are below its length),
+## up to 1024 a slot at a time as in len_table.
+fn enc_dist_table(maxd int) List[int]
+    lim := maxd.min(1024) + 1
     mut dt := [0]
-    mut d := 1
-    while d < 1025
-        c := dist_code(d)
-        dt.push(c + dist_extra(c).shl(6) + dist_base(c).shl(11))
-        d += 1
+    mut c := 0
+    while dt.len() < lim
+        b := dist_base(c)
+        e := c + dist_extra(c).shl(6) + b.shl(11)
+        hi := (b + (1).shl(dist_extra(c))).min(lim)
+        mut d := b
+        while d < hi
+            dt.push(e)
+            d += 1
+        c += 1
+    if maxd <= 1024
+        return dt
     mut j := 0
-    while j < WINDOW / 256
-        c := dist_code(j * 256 + 1)
+    c = 0
+    while j <= (maxd - 1).shr(8)
+        dj := j * 256 + 1
+        while c + 1 < NDIST and dj >= dist_base(c + 1)
+            c += 1
         dt.push(c + dist_extra(c).shl(6) + dist_base(c).shl(11))
         j += 1
     dt
@@ -120,7 +150,7 @@ fn encode(tk Toks) List[u8]
     # pass 1: symbols, frequencies and the forward extra-bits stream. ps[i] is the
     # literal/length symbol, plus (slot + 1) * 512 for a match.
     mut flit := [0 for _ in 0..NLIT]
-    dt := enc_dist_table()
+    dt := enc_dist_table(tk.n)
     mut fdist := [0 for _ in 0..NDIST]
     mut ps := List[int]()
     mut xo := List[u8]()
