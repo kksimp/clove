@@ -184,9 +184,10 @@ pub fn scan(buf bytes, own int, pat bytes, fold bool) List[int]
             i += 1
     hits
 
-pub fn line_start(buf bytes, p int) int
+## The start of the line holding p, but not before `lo`.
+pub fn line_start(buf bytes, p int, lo int) int
     mut i := p
-    while i > 0 and buf[i - 1] != 10
+    while i > lo and buf[i - 1] != 10
         i -= 1
     i
 
@@ -235,7 +236,8 @@ pub fn newlines(buf bytes, lo int, hi int) int
     buf := b"alpha beta\nbeta beta\ngamma\n"
     hits := scan(buf, buf.len(), b"beta", false)
     assert_eq(hits, [6, 11])
-    assert_eq(line_start(buf, 17), 11)
+    assert_eq(line_start(buf, 17, 0), 11)
+    assert_eq(line_start(buf, 17, 13), 13)
     assert_eq(line_end(buf, 17), 20)
     assert_eq(scan(b"Beta", 4, b"bETA", true), [0])
     assert_eq(scan(b"Beta", 4, b"bETA", false), [])
