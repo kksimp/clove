@@ -26,31 +26,41 @@ fn etable(cnt List[int], cum List[int], l int) List[int]
 ## to the symbol's row in the encode table, which etable shifts by 2^l to keep it positive.
 fn transforms(cnt List[int], cum List[int], l int) List[int]
     mut tt := [0 for _ in 0..cnt.len()]
-    for s in 0..cnt.len()
+    # while loops here and below: encode runs inside the block-level par for, and a
+    # `for` the compiler sends to the pool would nest a region that parks a worker
+    mut s := 0
+    while s < cnt.len()
         c := cnt[s]
         if c > 0
             mb := l - ilog2(c)
             tt[s] = (mb.shl(16) - c.shl(mb)).shl(32) + cum[s] - c + (1).shl(l)
+        s += 1
     tt
 
 ## Length codes by v = len - MINLEN: literal/length symbol + extra count * 512 + extra value * 8192.
 fn len_table() List[int]
     mut lt := List[int]()
-    for v in 0..MAXLEN - MINLEN + 1
+    mut v := 0
+    while v < MAXLEN - MINLEN + 1
         c := len_code(v)
         lt.push(257 + c + len_extra(c).shl(9) + (v - len_base(c)).shl(13))
+        v += 1
     lt
 
 ## Distance slots, packed slot + extra count * 64 + base * 2048: entry d for d <= 1024, else
 ## entry 1025 + (d - 1) / 256 (above 512 a slot covers whole 256-blocks of d - 1).
 fn enc_dist_table() List[int]
     mut dt := [0]
-    for d in 1..1025
+    mut d := 1
+    while d < 1025
         c := dist_code(d)
         dt.push(c + dist_extra(c).shl(6) + dist_base(c).shl(11))
-    for j in 0..WINDOW / 256
+        d += 1
+    mut j := 0
+    while j < WINDOW / 256
         c := dist_code(j * 256 + 1)
         dt.push(c + dist_extra(c).shl(6) + dist_base(c).shl(11))
+        j += 1
     dt
 
 struct Bits
@@ -75,10 +85,12 @@ fn Bits.finish(mut self)
 ## One alphabet's normalised counts: a used bit, then per symbol a 4-bit bit length and
 ## the bits under the leading one; a zero is followed by 4 bits of further zeros (0..15).
 fn put_counts(mut hw Bits, cnt List[int])
+    # while loops: encode runs inside the block-level par for (see transforms)
     mut used := false
-    for c in cnt
-        if c > 0
-            used = true
+    mut u := 0
+    while u < cnt.len() and not used
+        used = cnt[u] > 0
+        u += 1
     hw.put(if used then 1 else 0, 1)
     if not used
         return
@@ -102,11 +114,13 @@ fn encode(tk Toks) List[u8]
     toks := tk.toks
     dists := tk.dists
     k := toks.len()
+    # `flit` sits between the table calls so they don't fork (conc.par.15): this runs
+    # inside the block-level par for, and a nested fork parks a pool worker.
     lt := len_table()
-    dt := enc_dist_table()
     # pass 1: symbols, frequencies and the forward extra-bits stream. ps[i] is the
     # literal/length symbol, plus (slot + 1) * 512 for a match.
     mut flit := [0 for _ in 0..NLIT]
+    dt := enc_dist_table()
     mut fdist := [0 for _ in 0..NDIST]
     mut ps := List[int]()
     mut xo := List[u8]()
@@ -141,13 +155,17 @@ fn encode(tk Toks) List[u8]
         xo.push(xacc.bit_and(255).to_u8())
         xacc = xacc.shr(8)
         xn -= 8
+    # No two independent table calls are adjacent, so none forks (conc.par.15), as above.
     lcnt := norm(flit, LL)
-    dcnt := norm(fdist, LD)
     lcum := cumul(lcnt)
-    dcum := cumul(dcnt)
     ltt := transforms(lcnt, lcum, LL)
-    dtt := transforms(dcnt, dcum, LD)
+    mut xc := TL
     lst := etable(lcnt, lcum, LL)
+    mut xp := TL
+    dcnt := norm(fdist, LD)
+    dcum := cumul(dcnt)
+    dtt := transforms(dcnt, dcum, LD)
+    mut xd := TD
     dst := etable(dcnt, dcum, LD)
     # pass 2: encode backwards. Each symbol's bits go under the ones already written
     # (racc = racc << nb | bits) and 32-bit words leave from the top, so rb holds the
@@ -155,9 +173,6 @@ fn encode(tk Toks) List[u8]
     mut rb := List[int]()
     mut racc := 0
     mut rn := 0
-    mut xc := TL
-    mut xp := TL
-    mut xd := TD
     for j in 0..k
         p := ps[k - 1 - j]
         if p >= 512
