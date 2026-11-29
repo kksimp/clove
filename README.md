@@ -110,7 +110,8 @@ then:      u32 trailer length (this word and the magic included) | "CLX2"
 ```
 
 A binary block (one holding a NUL byte) has k 0 and no filter bytes: its trigrams would fill any
-filter, so it would cost 4 KB and rule nothing out. `grep -a` scans such blocks. An archive whose
+filter, so it would cost 4 KB and rule nothing out, and it is a candidate for every text: the text
+files that share it are still searched. An archive whose
 stream is at most 256 KB has k 0 on every block: `grep` decodes each block at most once and
 decoding so little takes about a millisecond, so the filter would only cost bytes (a 10 KB text
 file's archive is about 1 KB smaller).
@@ -122,8 +123,8 @@ its first trigrams while the successor's filter (or a successor with no filter) 
 split a match that crosses the boundary makes. The successor of a candidate is decoded only when it
 is a candidate itself, when the candidate's last bytes start the text, or when the candidate's last
 hit's line runs on into it, so matches and lines that cross a boundary are found. `grep` treats the text as a literal (at most one block long), reports
-the first match per line with file, line, the match's byte offset and the text around it (at most 512 bytes), skips blocks with a NUL byte
-unless `-a`, and stops at `--max` lines (default 200). Line numbers come from the newline counts,
+the first match per line with file, line, the match's byte offset and the text around it (at most 512 bytes), skips files whose bytes hold a NUL
+byte unless `-a`, and stops at `--max` lines (default 200). Line numbers come from the newline counts,
 so no earlier block is decoded.
 
 ### Search semantics
@@ -132,8 +133,10 @@ so no earlier block is decoded.
   there is no regex, no Unicode normalisation and no word matching. At most one block long.
 - **`-i` folds ASCII only** (`A-Z` to `a-z`), in the filter and in the match. `É` does not match `é`.
 - **Under three bytes** no trigram exists, so every text block is a candidate and is scanned.
-- **Binary data.** A block holding a NUL byte is skipped unless `-a`; `--json` reports the count as
-  `skipped_binary`. Text in UTF-16 or other NUL-bearing encodings therefore needs `-a`.
+- **Binary data.** A file whose bytes hold a NUL byte (the index's per-file flag) is skipped unless
+  `-a`; `--json` reports the number of such files as `skipped_binary`. A text file that shares a block
+  with a binary one is searched. Text in UTF-16 or other NUL-bearing encodings needs `-a`.
+  `describe` reports `content` per file the same way: `binary` (a NUL byte), `text`, or `unknown` (empty).
 - **Lines.** A line ends at `\n` or at the end of its file. One hit per line; `line` counts from 1 and comes from the newline counts,
   `offset` is the match's byte offset in the file. Lines longer than a block are cut at the block
   and its successor, and the text shown is at most 512 bytes around the match.
