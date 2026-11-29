@@ -120,6 +120,30 @@ so no earlier block is decoded.
 It keeps the last archive's parsed index and trailer, and reads them again only when the path, size
 or modified time changes.
 
+## In-place extraction (`x --in-place`)
+
+A zip or 7z archive must stay whole until the last file is out, so extracting needs the archive
+plus the whole output on disk. Clove's index is at the front and every block is independent, so
+`x --in-place ARCHIVE [DIR]` decodes from the last block backwards, a batch at a time: each block's
+bytes go into their files at their own offsets (a file first touched by its tail grows with zeros,
+sparse where the file system allows), the files the batch wrote are synced, and only then is the
+archive cut to the start of the batch's lowest block. The search trailer goes with the first cut;
+the archive is removed at the end. The spare space needed beyond the output is one batch of raw
+blocks (two per thread, 4 to 64; 8 MB for a fast archive at 4 threads), printed when it finishes.
+Extracting 60 MB of random data and 35 MB of text from a 68 MB archive peaked at 105 MB on disk in
+place, against 165 MB for `x` and a kept archive.
+
+Interruption is safe: a stopped run leaves an archive that ends exactly at a block's start, and
+`x --in-place` on it finishes the job with the blocks still whole (a batch written but not yet cut
+is written again with the same bytes). Link targets are kept in `ARCHIVE.clove-links` until the
+links are made at the end. The tree is the one `x` gives: the same bytes, links, modes and times.
+A partly consumed archive can only be finished this way: `t`, `x`, `read` and `grep` stop with
+`clove.format` and say so.
+
+The cost is one sync per file written (a file system has to put the bytes down before the archive
+gives up its copy): on the Linux cloud container `x --in-place` of 20,000 tiny files takes about
+5.5 s against 1.6 s for `x`; on one large file the two are within a quarter.
+
 ## Error rules
 
 - `clove.usage`: a command line the tool can't act on; the message says what is missing.
