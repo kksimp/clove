@@ -167,12 +167,17 @@ fn find_small(w List[u32], head List[u32], prev List[u32], pos int, n int, depth
 fn head_bits(n int) int
     HBITS.min(bitlen(n) + 1)
 
-## The parse of a block: `toks[i]` is a literal byte, or 256 + (length - MINLEN) with the
-## match distance in `dists[i]` (0 beside a literal); `n` is the block length.
+## The parse of a block: `toks[i]` is a literal byte, or 256 + (length - MINLEN) plus the
+## match distance * 1024 (under 2^30); `n` is the block length. One packed list, pushed:
+## a compressible block has far fewer tokens than bytes, so it is not sized to n up front.
 struct Toks
-    toks List[int]
-    dists List[int]
+    toks List[u32]
     n int
+
+## A token as `Toks` stores it: `t` (under 1024) plus the distance `d` (0 for a literal,
+## at most WINDOW) * 1024. The mask shows the compiler the value fits.
+fn tok(t int, d int) u32
+    t.bit_or(d.shl(10)).bit_and(4294967295).to_u32()
 
 ## Parses `d` into literals and matches. `depth` is the hash chain length (8 for the fast mode).
 fn parse(d List[u8], depth int) Toks
@@ -181,13 +186,12 @@ fn parse(d List[u8], depth int) Toks
     hm := (1).shl(head_bits(n)) - 1
     mut head := [(0).to_u32() for _ in 0..hm + 1]
     mut prev := [(0).to_u32() for _ in 0..n]
-    mut toks := List[int]()
-    mut dists := List[int]()
+    mut toks := List[u32]()
     if hm == HMASK
-        parse_into(d, w, mut head, mut prev, mut toks, mut dists, depth)
+        parse_into(d, w, mut head, mut prev, mut toks, depth)
     else
-        parse_into_small(d, w, mut head, mut prev, mut toks, mut dists, depth, hm)
-    Toks(toks: toks, dists: dists, n: n)
+        parse_into_small(d, w, mut head, mut prev, mut toks, depth, hm)
+    Toks(toks: toks, n: n)
 
 ## The parse loop over list parameters (their lengths and data stay in registers);
 ## the tokens are pushed in order.
@@ -196,8 +200,7 @@ fn parse_into(
     w List[u32],
     mut head List[u32],
     mut prev List[u32],
-    mut toks List[int],
-    mut dists List[int],
+    mut toks List[u32],
     depth int,
 )
     n := d.len()
@@ -231,8 +234,7 @@ fn parse_into(
             misses += 1
             stop := (pos + step).min(n)
             while pos < stop
-                toks.push(d[pos].to_int())
-                dists.push(0)
+                toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
             continue
         misses = 0
@@ -248,8 +250,7 @@ fn parse_into(
                 f2 = rp2
                 sc2 = rp2.bit_and(511)
             if f2 != 0 and sc2 > sc + 1
-                toks.push(d[pos].to_int())
-                dists.push(0)
+                toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
                 if pos <= last
                     h := hash4(w[pos].to_int())
@@ -257,8 +258,7 @@ fn parse_into(
                     head[h] = (pos + 1).to_u32()
                 ml = f2.bit_and(511)
                 md = f2.shr(9)
-        toks.push(256 + ml - MINLEN)
-        dists.push(md)
+        toks.push(tok(256 + ml - MINLEN, md))
         if md <= 4 or md != r0
             if md <= 4 or md != r1
                 r2 = r1
@@ -278,8 +278,7 @@ fn parse_into_small(
     w List[u32],
     mut head List[u32],
     mut prev List[u32],
-    mut toks List[int],
-    mut dists List[int],
+    mut toks List[u32],
     depth int,
     hm int,
 )
@@ -314,8 +313,7 @@ fn parse_into_small(
             misses += 1
             stop := (pos + step).min(n)
             while pos < stop
-                toks.push(d[pos].to_int())
-                dists.push(0)
+                toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
             continue
         misses = 0
@@ -331,8 +329,7 @@ fn parse_into_small(
                 f2 = rp2
                 sc2 = rp2.bit_and(511)
             if f2 != 0 and sc2 > sc + 1
-                toks.push(d[pos].to_int())
-                dists.push(0)
+                toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
                 if pos <= last
                     h := hash4(w[pos].to_int()).bit_and(hm)
@@ -340,8 +337,7 @@ fn parse_into_small(
                     head[h] = (pos + 1).to_u32()
                 ml = f2.bit_and(511)
                 md = f2.shr(9)
-        toks.push(256 + ml - MINLEN)
-        dists.push(md)
+        toks.push(tok(256 + ml - MINLEN, md))
         if md <= 4 or md != r0
             if md <= 4 or md != r1
                 r2 = r1
@@ -418,19 +414,11 @@ fn parse_quick(d List[u8], level int) Toks
     # a small block gets a table sized to it, as in parse
     qb := QBITS.min(bitlen(d.len()) + 1)
     mut head := [(0).to_u32() for _ in 0..(1).shl(qb) * ways]
-    mut toks := List[int]()
-    mut dists := List[int]()
-    quick_into(d, mut head, mut toks, mut dists, ways, qb)
-    Toks(toks: toks, dists: dists, n: d.len())
+    mut toks := List[u32]()
+    quick_into(d, mut head, mut toks, ways, qb)
+    Toks(toks: toks, n: d.len())
 
-fn quick_into(
-    d List[u8],
-    mut head List[u32],
-    mut toks List[int],
-    mut dists List[int],
-    ways int,
-    qb int,
-)
+fn quick_into(d List[u8], mut head List[u32], mut toks List[u32], ways int, qb int)
     n := d.len()
     last := n - 8
     mut misses := 0
@@ -443,8 +431,7 @@ fn quick_into(
             misses += 1
             stop := (pos + step).min(n)
             while pos < stop
-                toks.push(d[pos].to_int())
-                dists.push(0)
+                toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
             continue
         misses = 0
@@ -452,13 +439,11 @@ fn quick_into(
             # lazy: a longer match one byte later wins
             f2 := qprobe(d, mut head, pos + 1, n, ways, qb)
             if f2.bit_and(511) > f.bit_and(511) + 1
-                toks.push(d[pos].to_int())
-                dists.push(0)
+                toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
                 f = f2
         l := f.bit_and(511)
-        toks.push(256 + l - MINLEN)
-        dists.push(f.shr(9))
+        toks.push(tok(256 + l - MINLEN, f.shr(9)))
         end := (pos + l).min(last + 1)
         if ways == 1
             if pos + 2 < end
@@ -469,15 +454,14 @@ fn quick_into(
             # every position, the 5-byte key rolled one byte at a time
             mut p := pos + 1
             if p < end
-                mut k := load5(d, p)
+                mut key := load5(d, p)
                 while true
-                    qinsert(mut head, k, p, 2, qb)
+                    qinsert(mut head, key, p, 2, qb)
                     p += 1
                     if p >= end
                         break
-                    k = k.shr(8) + d[p + 4].to_int().shl(32)
+                    key = key.shr(8) + d[p + 4].to_int().shl(32)
         pos += l
     while pos < n
-        toks.push(d[pos].to_int())
-        dists.push(0)
+        toks.push(tok(d[pos].to_int(), 0))
         pos += 1
