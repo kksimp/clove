@@ -15,7 +15,14 @@ files=$(git ls-files '*.ail')
 # shellcheck disable=SC2086
 "$ail" fmt --check $files >/dev/null 2>&1 || red "fmt: run $ail fmt on the files above"
 "$ail" check . >/dev/null 2>&1 || red "$ail check ."
-for f in $(grep -l '^@test' $files); do "$ail" test "$f" >/dev/null 2>&1 || red "$ail test $f"; done
+# `ail test FILE` loads one file, so a module split over several files (fast/) is tested through a
+# root file that uses it (fast_test.ail runs the module's own tests too). A skipped test is a failure.
+for f in $(grep -l '^@test' $files); do
+  d=$(dirname "$f")
+  [ "$d" != . ] && [ "$(git ls-files "$d/*.ail" | wc -l)" -gt 1 ] && continue
+  out=$("$ail" test "$f" 2>&1) || red "$ail test $f"
+  case "$(echo "$out" | tail -1)" in *skipped*) red "$ail test $f: skipped tests" ;; esac
+done
 for f in $(git ls-files '*.sh'); do bash -n "$f" || red "bash -n $f"; done
 [ $fails = 0 ] && echo "CHECK GREEN" || echo "CHECK RED ($fails)"
 [ $fails = 0 ]
