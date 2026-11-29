@@ -799,14 +799,14 @@ fn price_reps(
 
 ## Every length of the nc matches in cl/cd at node `at`, each length at the shortest
 ## distance that reaches it. The distance price depends on the length only through
-## its context (ln - 2).min(3), so lengths 2, 3 and 4 are priced singly.
+## its context (ln - 2).min(3): dtab[ctx * 128 + key] holds it by distance under 64
+## and, above, by 64 + slot, plus the align price of the low four bits.
 fn price_matches(
     cl List[int],
     cd List[int],
     lpm List[int],
-    dsl List[int],
+    dtab List[int],
     dal List[int],
-    dex List[int],
     slt List[int],
     mut cost List[int],
     mut node List[int],
@@ -822,40 +822,24 @@ fn price_matches(
     mut ci := 0
     while ci < nc
         ml2 := cl[ci].min(lim)
-        dd := cd[ci]
-        s := slot_fast(slt, dd)
-        mut ex := 0
-        if dd < 64
-            ex = dex[dd]
-        else
-            nb := s.shr(1) - 1
-            ex = (nb - 4) * 16 + dal[(dd - (2 + s.bit_and(1)).shl(nb)).bit_and(15)]
-        mut ln := (prevl + 1).max(2)
-        while ln <= 4 and ln <= ml2
-            price_run(
-                mut cost,
-                mut node,
-                lpm,
-                at,
-                ln,
-                ln,
-                off,
-                npre + dsl[(ln - 2) * 64 + s] + ex,
-                dd + 4,
-            )
-            ln += 1
-        price_run(
-            mut cost,
-            mut node,
-            lpm,
-            at,
-            ln.max(5),
-            ml2,
-            off,
-            npre + dsl[192 + s] + ex,
-            dd + 4,
-        )
-        prevl = prevl.max(ml2)
+        if ml2 > prevl
+            dd := cd[ci]
+            mut key := dd
+            mut c0 := npre
+            if dd >= 64
+                key = 64 + slot_fast(slt, dd)
+                c0 += dal[dd.bit_and(15)]
+            code := (dd + 6) * 512
+            mut ln := prevl + 1
+            while ln <= 4 and ln <= ml2
+                c := c0 + dtab[(ln - 2) * 128 + key] + lpm[off + ln]
+                if c < cost[at + ln]
+                    cost[at + ln] = c
+                    node[at + ln] = code + ln
+                ln += 1
+            if ln <= ml2
+                price_run(mut cost, mut node, lpm, at, ln, ml2, off, c0 + dtab[384 + key], dd + 4)
+            prevl = ml2
         ci += 1
     0
 
@@ -894,8 +878,8 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
     mut hi := [0 for _ in 0..256]
     mut dsl := [0 for _ in 0..4 * 64]
     mut dal := [0 for _ in 0..16]
-    # the SPEC part of the distance price for distances under 64
-    mut dex := [0 for _ in 0..64]
+    # distance prices by length context (price_matches)
+    mut dtab := [0 for _ in 0..4 * 128]
     slt := [slot_of(v) for v in 0..8192]
     # per state * 4 + position context: literal flag, short repeat, match prefix,
     # and the four repeat prefixes
@@ -930,11 +914,24 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
         while vx < 16
             dal[vx] = p_rtree(e.p, ALIGN, 4, vx)
             vx += 1
-        mut dx := 4
+        mut dx := 0
         while dx < 64
             s := slot_of(dx)
-            nb := s.shr(1) - 1
-            dex[dx] = p_rtree(e.p, SPEC + s * 16, nb, dx - (2 + s.bit_and(1)).shl(nb))
+            mut ex := 0
+            if s >= 4
+                nb := s.shr(1) - 1
+                ex = p_rtree(e.p, SPEC + s * 16, nb, dx - (2 + s.bit_and(1)).shl(nb))
+            dtab[dx] = dsl[s] + ex
+            dtab[128 + dx] = dsl[64 + s] + ex
+            dtab[256 + dx] = dsl[128 + s] + ex
+            dtab[384 + dx] = dsl[192 + s] + ex
+            # slots from 12 up (distances from 64): the direct bits, align added per distance
+            ds := dx.max(12)
+            dk := (ds.shr(1) - 5) * 16
+            dtab[64 + ds] = dsl[ds] + dk
+            dtab[192 + ds] = dsl[64 + ds] + dk
+            dtab[320 + ds] = dsl[128 + ds] + dk
+            dtab[448 + ds] = dsl[192 + ds] + dk
             dx += 1
         for st in 0..12
             for ps in 0..4
@@ -1035,9 +1032,8 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                     cl,
                     cd,
                     lpm,
-                    dsl,
+                    dtab,
                     dal,
-                    dex,
                     slt,
                     mut cost,
                     mut node,
