@@ -17,63 +17,82 @@ fn hbit(x int) int
         e += 1
     e
 
-## The FSE spread written straight into a 2^l table (entry = symbol), then each entry
-## rewritten to base + nbits * 4096 + symbol * 65536. `cnt` is used up as the next-state
-## counters.
-fn dtable(mut cnt List[int], l int) List[int]
+## The decode table: entry u = base + nbits * 4096 + add[s] for the symbol s that owns
+## position u (FSE spread, see spread_inv), where s's next states x run from count to
+## 2 * count - 1 in position order, nbits = l - floor(log2 x) and base = x * 2^nbits - 2^l.
+fn dtable(cnt List[int], l int, add List[int]) List[int]
     t := (1).shl(l)
     m := t - 1
-    step := t.shr(1) + t.shr(3) + 3
-    mut tab := [0 for _ in 0..t]
-    mut pos := 0
-    for s in 0..cnt.len()
+    sy := syms(cnt)
+    inv := spread_inv(l)
+    # per symbol: the entry for its next state. From state x to x + 1 the base grows by
+    # 2^nbits, until it reaches 2^l: x + 1 is then a power of two, with base 0 and one
+    # bit fewer.
+    mut nx := List[int]()
+    mut s := 0
+    while s < cnt.len()
         c := cnt[s]
-        for _ in 0..c
-            tab[pos] = s
-            pos = (pos + step).bit_and(m)
-    for u in 0..t
-        s := tab[u]
-        x := cnt[s]
-        cnt[s] = x + 1
-        nb := l - hbit(x)
-        tab[u] = (x.shl(nb) - t) + nb.shl(12) + s.shl(16)
+        nb0 := l - hbit(c)
+        nx.push(if c > 0 then c.shl(nb0) - t + nb0.shl(12) + add[s] else 0)
+        s += 1
+    mut tab := List[int]()
+    mut u := 0
+    mut i := 0
+    while u < t
+        k := sy[i]
+        e := nx[k]
+        tab.push(e)
+        step := (1).shl(e.shr(12).bit_and(15))
+        base := e.bit_and(4095)
+        nx[k] = if base + step < t then e + step else e - base - 4096
+        u += 1
+        i = (i + inv).bit_and(m)
     tab
 
-## Literal/length entries also carry, for a length symbol, its extra-bit count (bits
-## 28..31) and MINLEN + base (bits 32 up). BAD (bit 25) marks a symbol that may not
-## appear: the end-of-block code, or any length when the block has no distances.
+## Literal/length entries carry the symbol (bits 16..24) and, for a length symbol, its
+## extra-bit count (bits 28..31) and MINLEN + base (bits 32 up). BAD (bit 25) marks a
+## symbol that may not appear: the end-of-block code, or any length when the block has no
+## distances.
 BAD := 33554432
 
-fn ltable(mut cnt List[int], nodist bool) List[int]
-    mut tab := dtable(mut cnt, LL)
-    for u in 0..TL
-        e := tab[u]
-        sym := e.shr(16)
+fn ltable(cnt List[int], nodist bool) List[int]
+    mut add := List[int]()
+    mut sym := 0
+    while sym < NLIT
+        mut a := sym.shl(16)
         if sym >= 256
             if sym == EOB or nodist
-                tab[u] = e + BAD
+                a += BAD
             else
                 lc := sym - 257
-                tab[u] = e + len_extra(lc).shl(28) + (MINLEN + len_base(lc)).shl(32)
-    tab
+                a += len_extra(lc).shl(28) + (MINLEN + len_base(lc)).shl(32)
+        add.push(a)
+        sym += 1
+    dtable(cnt, LL, add)
 
 ## Distance entries: base + nbits * 4096, extra-bit count (bits 16..23), base (bits 24 up).
-fn dist_table(mut cnt List[int]) List[int]
-    mut tab := dtable(mut cnt, LD)
-    for u in 0..TD
-        e := tab[u]
-        dc := e.shr(16)
-        tab[u] = e.bit_and(65535) + dist_extra(dc).shl(16) + dist_base(dc).shl(24)
-    tab
+## The per-symbol part is set for each slot dc here.
+fn dist_table(cnt List[int]) List[int]
+    mut add := List[int]()
+    mut dc := 0
+    while dc < NDIST
+        add.push(dist_extra(dc).shl(16) + dist_base(dc).shl(24))
+        dc += 1
+    dtable(cnt, LD, add)
 
-## k bits at bit position bp of src, zero past the end (the header only).
+## k <= 17 bits at bit position bp of src, zero past the end (the header only).
 fn bits_at(src List[u8], bp int, k int) int
-    mut v := 0
-    for i in 0..k
-        q := bp + i
-        b := if q / 8 < src.len() then src[q / 8].to_int().shr(q % 8).bit_and(1) else 0
-        v = v.bit_or(b.shl(i))
-    v
+    q := bp.shr(3)
+    mut w := 0
+    if q + 2 < src.len()
+        w = src[q].to_int() + src[q + 1].to_int().shl(8) + src[q + 2].to_int().shl(16)
+    else
+        mut i := 0
+        while i < 3
+            if q + i < src.len()
+                w += src[q + i].to_int().shl(8 * i)
+            i += 1
+    w.shr(bp.bit_and(7)).bit_and((1).shl(k) - 1)
 
 ## One alphabet's counts as `put_counts` wrote them (empty when the zero runs overrun).
 fn read_counts(src List[u8], mut bp int, n int) List[int]
@@ -104,8 +123,8 @@ pub fn decompress(src List[u8], n int) List[u8]
     if end < 2 or src[0].to_int() != VERSION
         return []
     mut bp := 8
-    mut lcnt := read_counts(src, mut bp, NLIT)
-    mut dcnt := read_counts(src, mut bp, NDIST)
+    lcnt := read_counts(src, mut bp, NLIT)
+    dcnt := read_counts(src, mut bp, NDIST)
     if bp > src.len() * 8 or lcnt.len() != NLIT or dcnt.len() != NDIST
         return []
     mut lsum := 0
@@ -134,8 +153,8 @@ pub fn decompress(src List[u8], n int) List[u8]
     mend := mstart + mlen
     if mend > end
         return []
-    lt := if lsum > 0 then ltable(mut lcnt, dsum == 0) else [BAD]
-    dt := if dsum > 0 then dist_table(mut dcnt) else [0]
+    lt := if lsum > 0 then ltable(lcnt, dsum == 0) else [BAD]
+    dt := if dsum > 0 then dist_table(dcnt) else [0]
     mut out := zeros(n)
     mut p := mstart
     mut acc := 0
