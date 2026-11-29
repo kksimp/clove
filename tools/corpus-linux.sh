@@ -57,6 +57,9 @@ pkg alsa-utils && files "$w/alsa-utils" -name '*.wav' | xargs -0 cat 2>/dev/null
 awk -v n="$cap" 'BEGIN{srand(1); while (s < n) { l = sprintf("2026-10-25T12:%02d:%02d level=%s req=%d path=/api/v1/items/%d ms=%d\n", int(rand()*60), int(rand()*60), (rand()<.9?"info":"warn"), int(rand()*1e6), int(rand()*500), int(rand()*900)); printf "%s", l; s += length(l) } }' | keep logs
 python3 -I -c 'import random,sys; random.seed(1); sys.stdout.buffer.write(random.randbytes(int(sys.argv[1])))' "$cap" | keep random
 gzip -6 -n -c "$out/dict" | keep gzipped
+# Mixed: 1.5 MB pieces of prose, audio, image, source and machine code in one file, so a block
+# spans kinds (per-segment filters, window priming)
+for k in prose audio image source exe; do [ -f "$out/$k" ] && head -c 1572864 "$out/$k"; done | keep mixed
 for f in "$out"/*; do [ -s "$f" ] || rm -f "$f"; done
 (cd "$out" && rm -f MANIFEST && for f in *; do printf '%s %d %s\n' "$f" "$(wc -c <"$f")" "$(sha256sum <"$f" | cut -d' ' -f1)"; done >"$w/m" && mv "$w/m" MANIFEST)
 cat "$out/MANIFEST"

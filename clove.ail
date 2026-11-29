@@ -182,11 +182,164 @@ fn delta_wins(blk List[u8], stride int, engine int) bool
     b := if engine == 4 then fast.compress(f, 8).len() else lz.compress(f, 1).len()
     b * 100 < a * TRIAL_PCT
 
-## The payload of a block with filter 3: descriptor byte `desc`, then the coded bytes.
-fn described(desc int, c List[u8]) List[u8]
-    mut out := [desc.to_u8()]
+## ---- per-segment filters ----
+## A block is cut into SEG-byte segments; each gets a filter code from a WIN-byte window
+## in its middle: 0 none, 3 + stride * 16 delta (filt.ail), 4 x86-64 calls and
+## RIP-relative operands, 5 ARM64 bl and ADRP (exe.ail). Neighbours with the same code
+## merge. A plan is a flat list: length, code, length, code, ... covering the block, so
+## a block holding source then audio filters only the audio.
+SEG := 65536
+WIN := 8192
+
+fn push_seg(mut pl List[int], len int, c int)
+    k := pl.len()
+    if k > 0 and pl[k - 1] == c
+        pl[k - 2] = pl[k - 2] + len
+    else
+        pl.push(len)
+        pl.push(c)
+
+## The filter plan of `blk`. cm keeps the file header's executable filter (`hint`) on
+## segments the content check leaves unfiltered: its machine-code contexts help them.
+fn plan(blk List[u8], engine int, hint int) List[int]
+    n := blk.len()
+    mut pl := List[int]()
+    mut lo := 0
+    while lo < n
+        hi := (lo + SEG).min(n)
+        w0 := lo + (hi - lo - WIN).max(0) / 2
+        w1 := (w0 + WIN).min(hi)
+        mut c := 0
+        if w1 - w0 < 4096 and pl.len() > 0
+            c = pl[pl.len() - 1]
+        else
+            k0 := exe.choose_window(blk, w0, w1)
+            k := if k0 == 0 and engine == 1 then hint else k0
+            c = if k == 1 then 4 else if k == 2 then 5 else 0
+            if c == 0
+                st := filt.choose_window(blk, w0, w1, engine == 1)
+                c = if st > 0 then 3 + st.shl(4) else 0
+        push_seg(mut pl, hi - lo, c)
+        lo = hi
+    pl
+
+## Drops the delta segments that lose the quick trial (delta_wins) for an lz engine.
+fn trial(blk List[u8], pl List[int], engine int) List[int]
+    mut out := List[int]()
+    mut lo := 0
+    for j in 0..pl.len() / 2
+        len := pl[2 * j]
+        c := pl[2 * j + 1]
+        keep := c.bit_and(15) != 3 or delta_wins(blk[lo..lo + len], c.shr(4), engine)
+        push_seg(mut out, len, if keep then c else 0)
+        lo += len
+    out
+
+## The plan with its delta segments unfiltered.
+fn no_delta(pl List[int]) List[int]
+    mut out := List[int]()
+    for j in 0..pl.len() / 2
+        c := pl[2 * j + 1]
+        push_seg(mut out, pl[2 * j], if c.bit_and(15) == 3 then 0 else c)
+    out
+
+fn has_filter(pl List[int]) bool
+    mut hit := false
+    for j in 0..pl.len() / 2
+        if pl[2 * j + 1] != 0
+            hit = true
+    hit
+
+fn has_delta(pl List[int]) bool
+    mut hit := false
+    for j in 0..pl.len() / 2
+        if pl[2 * j + 1].bit_and(15) == 3
+            hit = true
+    hit
+
+## cm's machine-code contexts: on when any segment holds x86 (1) or ARM64 (2) code.
+fn cm_kind(pl List[int]) int
+    mut k := 0
+    for j in 0..pl.len() / 2
+        c := pl[2 * j + 1]
+        if c == 4
+            k = 1
+        if c == 5 and k == 0
+            k = 2
+    k
+
+## Applies (enc) or undoes the plan's filters, segment by segment.
+fn apply(blk List[u8], pl List[int], enc bool) List[u8]
+    mut out := List[u8]()
+    mut lo := 0
+    for j in 0..pl.len() / 2
+        len := pl[2 * j]
+        c := pl[2 * j + 1]
+        id := c.bit_and(15)
+        piece := blk[lo..lo + len]
+        if id == 3
+            out.extend(filt.delta(piece, c.shr(4), enc))
+        elif id == 4 or id == 5
+            out.extend(exe.filter_at(piece, id, enc, lo))
+        else
+            out.extend(piece)
+        lo += len
+    out
+
+## The payload of a block with filter 3: the plan (varint segment count, then per
+## segment a varint length and the code byte), then the coded bytes.
+fn with_plan(pl List[int], c List[u8]) List[u8]
+    mut h := List[int]()
+    uv(mut h, pl.len() / 2)
+    for j in 0..pl.len() / 2
+        uv(mut h, pl[2 * j])
+        h.push(pl[2 * j + 1])
+    mut out := [x.to_u8() for x in h]
     out.extend(c)
     out
+
+## Reads a plan from the front of a payload: the plan, then the header length last.
+## Any damage (a bad varint, an unknown code, lengths that do not sum to `n`) gives an
+## empty list, and the block fails its checks.
+fn read_plan(w List[u8], n int) List[int]
+    mut pl := List[int]()
+    mut p := 0
+    mut total := 0
+    # count, then length and code per segment
+    mut need := 1
+    mut got := 0
+    while got < need
+        mut v := 0
+        mut sh := 0
+        mut done := false
+        while not done
+            if p >= w.len() or sh > 49
+                return []
+            b := w[p].to_int()
+            p += 1
+            v += b.bit_and(127).shl(sh)
+            sh += 7
+            done = b < 128
+        if got == 0
+            need = 1 + v
+            if v < 1 or v > n
+                return []
+        else
+            if p >= w.len()
+                return []
+            c := w[p].to_int()
+            p += 1
+            id := c.bit_and(15)
+            if not (c == 0 or (id == 3 and c.shr(4) > 0) or c == 4 or c == 5) or v < 1
+                return []
+            pl.push(v)
+            pl.push(c)
+            total += v
+        got += 1
+    if total != n
+        return []
+    pl.push(p)
+    pl
 
 fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     nb := nblocks(data.len(), bsize)
@@ -207,46 +360,31 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
             e := (s + bsize).min(data.len())
             raw := data[s..e]
             blk := raw.to_list()
-            # The executable filter comes from the block's content: data sections of programs
-            # code smaller unfiltered (lib opt 2.8%). cm keeps the file header's filter where
-            # there is one, since its machine-code contexts help those blocks (lib max 2%).
             hint := kinds[i]
-            kind := if engine == 1 and hint != 0 then hint else exe.choose(blk)
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
-            # A delta stride is kept only when the block codes smaller with it; sampled
-            # data can look incompressible to the probe and still shrink after delta.
-            pick := if kind == 0 then filt.choose(blk, engine == 1) else 0
-            # lz engines: a quick trial on the sample settles the stride, so the block is
-            # coded once. cm codes both ways (its pick is rare, and only cm can tell).
-            stride := if pick > 0 and engine != 1 and not delta_wins(
-                blk,
-                pick,
-                engine,
-            ) then 0 else pick
+            # Filters are chosen per segment from content (plan). lz engines settle each
+            # delta segment with a quick trial and code the block once; cm codes it with
+            # and without its delta segments and keeps the smaller.
+            pl0 := plan(blk, engine, hint)
+            pl := if engine != 1 then trial(blk, pl0, engine) else pl0
             parts[i] = blk
-            if stride > 0 and engine != 1
-                c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
-                if c2.len() + 1 < blk.len()
-                    parts[i] = described(3 + stride.shl(4), c2)
-                    filts[i] = 3
-            else
-                if not probe.incompressible(blk)
-                    # Machine code takes the wide filters in a descriptor byte: x86 calls and
-                    # RIP-relative operands (exe opt 2.3%, max 3.0%, lib opt 1.1% smaller),
-                    # ARM64 bl and ADRP (unbenched: no ARM64 code in the bench corpus).
-                    wide := kind == 1 or kind == 2
-                    fk := if kind == 1 then 4 else if kind == 2 then 5 else kind
-                    src := if kind == 0 then blk else exe.filter(blk, fk, true)
-                    c := code(src, engine, kind, odepth, oskip)
-                    if c.len() + (if wide then 1 else 0) < blk.len()
-                        parts[i] = if wide then described(fk, c) else c
-                        filts[i] = if wide then 3 else kind
-                if stride > 0
-                    c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
-                    if c2.len() + 1 < parts[i].len()
-                        parts[i] = described(3 + stride.shl(4), c2)
-                        filts[i] = 3
+            # Sampled data can look incompressible to the probe and still shrink after delta.
+            if has_filter(pl) or not probe.incompressible(blk)
+                f := has_filter(pl)
+                c := code(apply(blk, pl, true), engine, cm_kind(pl), odepth, oskip)
+                w := if f then with_plan(pl, c) else c
+                if w.len() < blk.len()
+                    parts[i] = w
+                    filts[i] = if f then 3 else 0
+                if engine == 1 and has_delta(pl)
+                    p2 := no_delta(pl)
+                    f2 := has_filter(p2)
+                    c2 := code(apply(blk, p2, true), engine, cm_kind(p2), odepth, oskip)
+                    w2 := if f2 then with_plan(p2, c2) else c2
+                    if w2.len() < parts[i].len()
+                        parts[i] = w2
+                        filts[i] = if f2 then 3 else 0
         first = last
     clens := [q.len() for q in parts]
     engines := [
@@ -296,26 +434,23 @@ fn decode(
 ## (codec 0) never comes here: returning the parameter would copy it, and at the AIL pin
 ## a copy of a list made by `bytes.to_list()` takes 8 bytes per element.
 fn unpack(whole List[u8], n int, codec int, fl int) List[u8]
-    # Filter 3: the descriptor byte names the filter (low 4 bits) and the delta stride.
-    described := fl == 3 and whole.len() > 0
-    desc := if described then whole[0].to_int() else fl
-    kind := desc.bit_and(15)
-    stride := desc.shr(4)
-    exek := if kind == 1 or kind == 2 or kind == 4 or kind == 5 then kind else 0
-    mut dec := List[u8]()
-    if described
-        dec = codec_body(whole[1..whole.len()], n, codec, exek)
-    else
-        dec = codec_body(whole, n, codec, exek)
-    if exek > 0
-        return exe.filter(dec, exek, false)
-    if kind == 3 and stride > 0
-        return filt.delta(dec, stride, false)
-    dec
+    if fl == 3
+        # Filter 3: the per-segment plan heads the payload.
+        pr := read_plan(whole, n)
+        if pr.len() == 0
+            return []
+        h := pr[pr.len() - 1]
+        pl := pr[0..pr.len() - 1]
+        dec := codec_body(whole[h..whole.len()], n, codec, cm_kind(pl))
+        if dec.len() != n
+            return []
+        return apply(dec, pl, false)
+    dec := codec_body(whole, n, codec, fl)
+    if fl == 0 then dec else exe.filter(dec, fl, false)
 
 fn codec_body(comp List[u8], n int, codec int, exek int) List[u8]
     if codec == 1
-        return cm.decompress(comp, n, if exek >= 4 then exek - 3 else exek)
+        return cm.decompress(comp, n, exek)
     if codec == 2
         return lz.decompress(comp, n)
     fast.decompress(comp, n)
@@ -2186,3 +2321,77 @@ fn same_file(a str, b str) bool ! fs.IoError
         assert_eq(a.engines[0].shr(4), 3)
         cmd_extract(arc, "{root}/out{engine}")?
         assert(same_file("{root}/img", "{root}/out{engine}/{root}/img")?)
+
+## 16-bit mono samples of a random walk (audio), `n` bytes.
+fn pcm(n int, seed int) List[u8]
+    mut xs := List[u8]()
+    mut v := 3000
+    mut x := seed
+    for _ in 0..n / 2
+        x = (x * 1103515245 + 12345).bit_and(2147483647)
+        v = v + x.shr(16).bit_and(63) - 31
+        u := v.bit_and(65535)
+        xs.push(u.bit_and(255).to_u8())
+        xs.push(u.shr(8).to_u8())
+    xs
+
+## Text with no strided structure, `n` bytes.
+fn prose(n int) List[u8]
+    mut t := List[u8]()
+    mut i := 0
+    while t.len() < n
+        t.extend("the {i % 97} quick brown foxes jump over {i * 7 % 13} lazy dogs. ".to_bytes().to_list())
+        i += 1
+    t[0..n]
+
+## x86 code calling four shared functions every 16 bytes, `n` bytes (filler noise).
+fn calls(n int, seed int) List[u8]
+    mut d := test_bytes(n, seed).to_list()
+    mut p := 0
+    while p + 16 <= n
+        rel := (p / 65536 * 65536 + 300 + p / 16 % 4 * 64 - (p + 5)).bit_and(4294967295)
+        d[p] = (232).to_u8()
+        for j in 0..4
+            d[p + 1 + j] = rel.shr(8 * j).bit_and(255).to_u8()
+        p += 16
+    d
+
+@test fn a_block_of_text_then_audio_filters_only_the_audio()
+    mut b := prose(131072)
+    b.extend(pcm(131072, 5))
+    for engine in [4, 3, 1]
+        pl := plan(b, engine, 0)
+        assert_eq(pl, [131072, 0, 131072, 3 + 2 * 16])
+    assert_eq(apply(apply(b, plan(b, 3, 0), true), plan(b, 3, 0), false), b)
+
+@test fn a_block_of_code_then_data_filters_only_the_code()
+    mut b := calls(131072, 3)
+    b.extend(prose(131072))
+    pl := plan(b, 3, 0)
+    assert_eq(pl, [131072, 4, 131072, 0])
+    assert_eq(apply(apply(b, pl, true), pl, false), b)
+    # cm keeps the header's filter on the data half
+    assert_eq(plan(b, 1, 1), [262144, 4])
+
+@test fn plans_round_trip_and_damage_is_caught()
+    pl := [65536, 0, 70000, 35, 100, 4]
+    w := with_plan(pl, [(9).to_u8()])
+    r := read_plan(w, 135636)
+    assert_eq(r[0..6], pl)
+    assert_eq(w[r[6]].to_int(), 9)
+    assert_eq(read_plan(w, 135637).len(), 0)
+    assert_eq(read_plan(w[0..3], 135636).len(), 0)
+    assert_eq(read_plan([(1).to_u8(), (5).to_u8(), (7).to_u8()], 5).len(), 0)
+
+@needs(fs) @test fn mixed_blocks_round_trip_in_every_engine()
+    root := "{TEST_DIR}/mixed"
+    fs.make_dir(root)?
+    mut b := prose(70000)
+    b.extend(pcm(140000, 2))
+    b.extend(calls(150000, 4))
+    fs.write_bytes("{root}/m", bytes.from_list(b))?
+    for engine in [4, 3, 2, 1]
+        arc := "{root}/m{engine}.clove"
+        cmd_add(arc, ["{root}/m"], 262144, engine, [])?
+        cmd_extract(arc, "{root}/out{engine}")?
+        assert(same_file("{root}/m", "{root}/out{engine}/{root}/m")?)

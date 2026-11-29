@@ -116,6 +116,19 @@ pub fn choose(d List[u8]) int
         rx += x86_repeats(d, lo, hi, n, mut sx)
         ra += arm64_repeats(d, lo, hi, n, mut sa)
         total += hi - lo
+    verdict(rx, ra, total)
+
+## `choose` over the one window `d[lo..hi]`, with targets anywhere in `d`.
+pub fn choose_window(d List[u8], lo int, hi int) int
+    if hi - lo < 4096
+        return NONE
+    mut sx := [0 for _ in 0..(1).shl(TBITS)]
+    mut sa := [0 for _ in 0..(1).shl(TBITS)]
+    rx := x86_repeats(d, lo, hi, d.len(), mut sx)
+    ra := arm64_repeats(d, lo, hi, d.len(), mut sa)
+    verdict(rx, ra, hi - lo)
+
+fn verdict(rx int, ra int, total int) int
     if rx * 2000 < total and ra * 2000 < total
         return NONE
     if rx >= ra then X86 else ARM64
@@ -158,7 +171,7 @@ fn x86(d List[u8], enc bool) List[u8]
 ## `adrp`, also ADRP (bit 31 set, bits 28-24 10000): its 21-bit page offset (immlo in bits
 ## 30-29, immhi in bits 23-5) becomes an absolute page of the block, as xz's ARM64 filter
 ## does. The bits that identify either instruction are never changed.
-fn arm64(d List[u8], enc bool, adrp bool) List[u8]
+fn arm64(d List[u8], enc bool, adrp bool, base int) List[u8]
     n := d.len()
     mut out := List[u8]()
     mut i := 0
@@ -168,14 +181,14 @@ fn arm64(d List[u8], enc bool, adrp bool) List[u8]
             + d[i + 2].to_int().shl(16)
             + d[i + 3].to_int().shl(24)
         if w.shr(26) == 37
-            pc := i / 4
+            pc := (base + i) / 4
             imm := w.bit_and(67108863)
             w2 := (if enc then imm + pc else imm - pc).bit_and(67108863) + 2483027968
             for k in 0..4
                 out.push(w2.shr(8 * k).bit_and(255).to_u8())
         elif adrp and w.bit_and(2667577344) == 2415919104
             imm := w.shr(5).bit_and(524287).shl(2) + w.shr(29).bit_and(3)
-            pg := i.shr(12)
+            pg := (base + i).shr(12)
             v := (if enc then imm + pg else imm - pg).bit_and(2097151)
             w2 := w.bit_and(2667577375) + v.bit_and(3).shl(29) + v.shr(2).shl(5)
             for k in 0..4
@@ -212,7 +225,7 @@ fn rip_op(op int) bool
 ## decoder makes the same decisions. Conditional jumps (0F 80..8F rel32) were measured
 ## too and left out: exe opt 0.5% bigger, lib 0.1% smaller (their targets are local and
 ## rarely shared, so absolute targets only spread the small relative values).
-fn x86_wide(d List[u8], enc bool) List[u8]
+fn x86_wide(d List[u8], enc bool, base int) List[u8]
     n := d.len()
     mut out := List[u8]()
     mut i := 0
@@ -225,7 +238,7 @@ fn x86_wide(d List[u8], enc bool) List[u8]
             out.push(d[i])
             out.push(d[i + 1])
             out.push(d[i + 2])
-            conv32(d, i + 3, i + 7, enc, mut out)
+            conv32(d, i + 3, base + i + 7, enc, mut out)
             i += 7
             continue
         out.push(d[i])
@@ -236,7 +249,7 @@ fn x86_wide(d List[u8], enc bool) List[u8]
                     + d[i + 2].to_int().shl(8)
                     + d[i + 3].to_int().shl(16)
                     + (if top == 255 then 16777216 else 0)
-                p := i + 5
+                p := base + i + 5
                 w := (if enc then v + p else v - p).bit_and(33554431)
                 out.push(w.bit_and(255).to_u8())
                 out.push(w.shr(8).bit_and(255).to_u8())
@@ -255,11 +268,17 @@ pub fn filter(d List[u8], kind int, enc bool) List[u8]
     if kind == X86
         return x86(d, enc)
     if kind == ARM64
-        return arm64(d, enc, false)
+        return arm64(d, enc, false, 0)
+    filter_at(d, kind, enc, 0)
+
+## Filter `kind` on a piece of a block that starts at block position `base` (4-aligned):
+## targets become absolute positions in the block, so pieces agree on them. Kinds X86W
+## and ARM64W only; any other kind leaves the piece as it is.
+pub fn filter_at(d List[u8], kind int, enc bool, base int) List[u8]
     if kind == ARM64W
-        return arm64(d, enc, true)
+        return arm64(d, enc, true, base)
     if kind == X86W
-        return x86_wide(d, enc)
+        return x86_wide(d, enc, base)
     d
 
 fn sample(n int, seed int) List[u8]

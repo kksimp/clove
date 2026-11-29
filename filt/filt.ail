@@ -104,17 +104,32 @@ pub fn choose(d List[u8], cm bool) int
     n := d.len()
     if n < 4096
         return 0
+    whole := n <= SLICE * SLICES
+    nslices := if whole then 1 else SLICES
+    mut los := List[int]()
+    mut his := List[int]()
+    for s in 0..nslices
+        lo := if whole then 0 else (n - SLICE) * s / (SLICES - 1)
+        los.push(lo)
+        his.push(if whole then n else lo + SLICE)
+    decide(d, los, his, cm)
+
+## `choose` over the one window `d[lo..hi]` (at least 4 KB, else 0).
+pub fn choose_window(d List[u8], lo int, hi int, cm bool) int
+    if hi - lo < 4096
+        return 0
+    decide(d, [lo], [hi], cm)
+
+fn decide(d List[u8], los List[int], his List[int], cm bool) int
     st := strides()
     mut raw := [0 for _ in 0..256]
     mut res := [0 for _ in 0..256 * NSTRIDES]
     mut heads := [0 for _ in 0..(1).shl(HBITS)]
     mut total := 0
     mut repeats := 0
-    whole := n <= SLICE * SLICES
-    nslices := if whole then 1 else SLICES
-    for s in 0..nslices
-        lo := if whole then 0 else (n - SLICE) * s / (SLICES - 1)
-        hi := if whole then n else lo + SLICE
+    for s in 0..los.len()
+        lo := los[s]
+        hi := his[s]
         for i in lo..hi
             raw[d[i].to_int()] += 1
         for k in 0..NSTRIDES
