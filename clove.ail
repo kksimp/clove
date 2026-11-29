@@ -187,8 +187,10 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     Packed(data: all, clens: clens, crcs: crcs, engines: engines, index: index)
 
 ## Decodes blocks `first..last` (positions in the arrays) on all cores; `data` holds
-## the archive bytes from archive offset `base`. A block that fails its length or CRC
-## check comes back empty.
+## the archive bytes from archive offset `base`. The result has one entry per block of
+## the range (entry 0 is block `first`). A block that fails its length or CRC check
+## comes back empty; with `keep` false every block comes back empty and `ok` says which
+## passed, so a test holds no decoded bytes.
 fn decode(
     data bytes,
     base int,
@@ -199,8 +201,10 @@ fn decode(
     rawlens List[int],
     first int,
     last int,
-) List[List[u8]]
-    mut out := [List[u8]() for _ in 0..clens.len()]
+    keep bool,
+) Decoded
+    mut out := [b"" for _ in first..last]
+    mut ok := [0 for _ in first..last]
     # The body keeps to what `par for` runs on the pool (conc.par.8): no `match`, no
     # constructor calls, and no method that changes a captured value; anything else runs
     # the loop on one core.
@@ -209,17 +213,37 @@ fn decode(
         comp := part.to_list()
         kind := engines[i].shr(4)
         codec := engines[i].bit_and(15)
-        mut dec := comp
-        if codec == 1
-            dec = cm.decompress(comp, rawlens[i], kind)
-        elif codec == 2
-            dec = lz.decompress(comp, rawlens[i])
-        elif codec == 3
-            dec = fast.decompress(comp, rawlens[i])
-        raw := if kind == 0 then dec else exe.filter(dec, kind, false)
+        raw := if codec == 0 then comp else unpack(comp, rawlens[i], codec, kind)
         if raw.len() == rawlens[i] and crc.crc32(raw) == crcs[i]
-            out[i] = raw
-    out
+            ok[i - first] = 1
+            if keep
+                out[i - first] = bytes.from_list(raw)
+    Decoded(blocks: out, ok: ok)
+
+## The raw bytes of a coded block (codec 1 to 3). A stored block (codec 0) never comes
+## here: returning the parameter would copy it, and at the AIL pin a copy of a list made
+## by `bytes.to_list()` takes 8 bytes per element.
+fn unpack(comp List[u8], n int, codec int, kind int) List[u8]
+    mut dec := List[u8]()
+    if codec == 1
+        dec = cm.decompress(comp, n, kind)
+    elif codec == 2
+        dec = lz.decompress(comp, n)
+    else
+        dec = fast.decompress(comp, n)
+    if kind == 0 then dec else exe.filter(dec, kind, false)
+
+## What `decode` gives back: the decoded bytes of each block (empty unless kept), and 1
+## for each block that passed its checks.
+struct Decoded
+    blocks List[bytes]
+    ok List[int]
+
+## Blocks per batch when decoding: two per pool thread, 4 to 64. Each batch holds its
+## decoded blocks until they are written, so fewer blocks mean less memory; at 4 threads,
+## 8 blocks peak near 90 MB on a fast archive against 130 MB for 16, for about 5% of speed.
+fn decode_batch() int
+    (2 * task.threads()).max(4).min(64)
 
 ## The raw length of every block of a stream of `total` bytes.
 fn rawlens_of(total int, bsize int) List[int]
@@ -230,17 +254,18 @@ fn part_of(archive str, lo int, hi int) bytes ! fs.IoError
     fs.read_range(archive, lo, hi - lo)?
 
 ## Decodes and checks blocks `lo..hi` (at most one batch) of the archive on all
-## cores, reading only their bytes.
-fn batch_decode(archive str, a Archive, lo int, hi int) List[List[u8]] ! CloveError | fs.IoError
+## cores, reading only their bytes. Entry 0 of the result is block `lo`; with `keep`
+## false the blocks are only checked.
+fn batch_decode(archive str, a Archive, lo int, hi int, keep bool) Decoded ! CloveError | fs.IoError
     rl := rawlens_of(a.total, a.bsize)
     base := a.offs[lo]
     end := a.offs[hi - 1] + a.clens[hi - 1]
     data := part_of(archive, base, end)?
     if data.len() < end - base
         return Bad(why: "the archive ends inside block {hi - 1}")
-    out := decode(data, base, a.offs, a.clens, a.engines, a.crcs, rl, lo, hi)
+    out := decode(data, base, a.offs, a.clens, a.engines, a.crcs, rl, lo, hi, keep)
     for i in lo..hi
-        if out[i].len() != rl[i]
+        if out.ok[i - lo] == 0
             return Bad(why: "block {i} is damaged")
     out
 
@@ -607,7 +632,7 @@ fn dest_of(dir str, name str) str
 
 ## Writes the bytes of block `i` to the files they belong to; `fi` is the first file
 ## not yet finished and comes back advanced.
-fn spill(a Archive, i int, blk List[u8], dir str, fi0 int) int ! fs.IoError
+fn spill(a Archive, i int, blk bytes, dir str, fi0 int) int ! fs.IoError
     bs := i * a.bsize
     be := bs + blk.len()
     mut fi := fi0
@@ -617,7 +642,7 @@ fn spill(a Archive, i int, blk List[u8], dir str, fi0 int) int ! fs.IoError
         if f.kind == 0 and f.size > 0 and f.off + f.size > bs
             lo := f.off.max(bs)
             hi := (f.off + f.size).min(be)
-            piece := bytes.from_list(blk[lo - bs..hi - bs])
+            piece := if lo == bs and hi == be then blk else blk[lo - bs..hi - bs]
             dest := dest_of(dir, f.name)
             if lo == f.off
                 fs.write_bytes(dest, piece)?
@@ -646,10 +671,10 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
     mut fi := 0
     mut lo := 0
     while lo < a.offs.len()
-        hi := (lo + BATCH).min(a.offs.len())
-        out := batch_decode(archive, a, lo, hi)?
+        hi := (lo + decode_batch()).min(a.offs.len())
+        out := batch_decode(archive, a, lo, hi, true)?
         for i in lo..hi
-            fi = spill(a, i, out[i], dir, fi)?
+            fi = spill(a, i, out.blocks[i - lo], dir, fi)?
         lo = hi
     for f in a.files
         print("{f.name}")
@@ -701,8 +726,8 @@ fn cmd_test(archive str, json bool) ! CloveError | fs.IoError
     a := load_archive(archive)?
     mut lo := 0
     while lo < a.offs.len()
-        hi := (lo + BATCH).min(a.offs.len())
-        batch_decode(archive, a, lo, hi)?
+        hi := (lo + decode_batch()).min(a.offs.len())
+        batch_decode(archive, a, lo, hi, false)?
         lo = hi
     if json
         print("\{\"ok\": true, \"files\": {a.files.len()}, \"blocks\": {a.offs.len()}}")
@@ -729,16 +754,36 @@ fn read_part(archive str, name str, lo int, hi int) bytes ! CloveError | fs.IoEr
         return b""
     b0 := (f.off + lo) / a.bsize
     b1 := (f.off + end - 1) / a.bsize + 1
-    mut buf := List[u8]()
+    # Each block contributes only the bytes of lo..end that lie in it, joined once.
+    mut pieces := List[bytes]()
     mut g0 := b0
     while g0 < b1
-        g1 := (g0 + BATCH).min(b1)
-        out := batch_decode(archive, a, g0, g1)?
+        g1 := (g0 + decode_batch()).min(b1)
+        out := batch_decode(archive, a, g0, g1, true)?
         for i in g0..g1
-            buf.extend(out[i])
+            bs := i * a.bsize
+            blk := out.blocks[i - g0]
+            plo := (f.off + lo - bs).max(0)
+            phi := (f.off + end - bs).min(blk.len())
+            pieces.push(if plo == 0 and phi == blk.len() then blk else blk[plo..phi])
         g0 = g1
-    s := f.off + lo - b0 * a.bsize
-    bytes.from_list(buf[s..s + end - lo])
+    join_bytes(pieces)
+
+## The pieces end to end, joined in pairs so each byte is copied about log2(pieces) times.
+fn join_bytes(pieces List[bytes]) bytes
+    if pieces.len() == 0
+        return b""
+    mut level := pieces
+    while level.len() > 1
+        mut next := List[bytes]()
+        mut k := 0
+        while k + 1 < level.len()
+            next.push(level[k] + level[k + 1])
+            k += 2
+        if k < level.len()
+            next.push(level[k])
+        level = next
+    level[0]
 
 fn cmd_read(archive str, name str, lo int, hi int, out str) ! CloveError | fs.IoError
     part := read_part(archive, name, lo, hi)?
@@ -858,14 +903,15 @@ fn run_grep(
                 rl,
                 0,
                 need.len(),
+                true,
             )
             r.decoded += need.len()
             for t in 0..need.len()
-                if got[t].len() != rl[t]
+                if got.ok[t] == 0
                     return Bad(why: "{f.name}: block {need[t]} is damaged")
             for j in cands[c0..c1]
-                own := bytes.from_list(got[at[j]])
-                buf := if j + 1 < nb then own + bytes.from_list(got[at[j + 1]]) else own
+                own := got.blocks[at[j]]
+                buf := if j + 1 < nb then own + got.blocks[at[j + 1]] else own
                 bs := (first + j) * a.bsize
                 # the file's bytes inside this block, and its end inside buf
                 flo := (f.off - bs).max(0)
@@ -1111,10 +1157,10 @@ fn cmd_bench(path str, bsize int, engine int) ! CloveError | fs.IoError
     rl := rawlens_of(data.len(), bsize)
     mut first := 0
     while first < nb
-        last := (first + BATCH).min(nb)
-        out := decode(p.data, 0, offs, p.clens, p.engines, p.crcs, rl, first, last)
+        last := (first + decode_batch()).min(nb)
+        out := decode(p.data, 0, offs, p.clens, p.engines, p.crcs, rl, first, last, false)
         for i in first..last
-            if out[i].len() != rl[i]
+            if out.ok[i - first] == 0
                 return Bad(why: "block {i} is damaged")
         first = last
     t2 := time.now_ms()
