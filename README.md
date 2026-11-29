@@ -18,6 +18,10 @@ same bytes. It is the larger program for comparing AIL with C and with 7-Zip.
 bench.sh corpus.txt                               # native build vs gzip/xz/zstd/7z
 ```
 
+Blocks compress and decode on every core. `-t N` with any command caps the
+threads at N (1 to 64; `AIL_THREADS=N` does the same); the archive's bytes do not
+depend on it.
+
 ## Archive format (`CLV5`)
 
 All integers are little-endian. The whole index is at the front, so one read finds
