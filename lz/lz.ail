@@ -341,55 +341,185 @@ fn rep_push(mut reps List[int], d int)
     reps[1] = reps[0]
     reps[0] = d
 
+## Here and in ins, find and the level 1 to 6 loop, `wrapping_*` marks arithmetic
+## that can't overflow: positions and lengths are under 2^31, v under 2^32 and the
+## multiplier under 2^30.
 fn hash4(d List[u8], pos int) int
-    v := d[pos].to_int()
-        + d[pos + 1].to_int().shl(8)
-        + d[pos + 2].to_int().shl(16)
-        + d[pos + 3].to_int().shl(24)
-    (v * 789008181).shr(20).bit_and(HMASK)
+    v := d[pos]
+        .to_int()
+        .wrapping_add(d[pos.wrapping_add(1)].to_int().shl(8))
+        .wrapping_add(d[pos.wrapping_add(2)].to_int().shl(16))
+        .wrapping_add(d[pos.wrapping_add(3)].to_int().shl(24))
+    v.wrapping_mul(789008181).shr(20).bit_and(HMASK)
 
 fn ins(mut head List[u32], mut prev List[u32], d List[u8], pos int, n int)
-    if pos + MINLEN <= n
+    if pos.wrapping_add(MINLEN) <= n
         h := hash4(d, pos)
         prev[pos] = head[h]
-        head[h] = (pos + 1).to_u32()
+        head[h] = pos.wrapping_add(1).to_u32()
 
 ## The match length at `a` and `b` from `l` bytes already known equal, up to `limit`.
 fn match_from(d List[u8], a int, b int, l int, limit int) int
     mut k := l
-    while k < limit and d[a + k] == d[b + k]
-        k += 1
+    while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
+        k = k.wrapping_add(1)
     k
 
 fn match_len(d List[u8], a int, b int, limit int) int
     mut k := 0
-    while k < limit and d[a + k] == d[b + k]
-        k += 1
+    while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
+        k = k.wrapping_add(1)
     k
 
-## The longest earlier match for `pos`, packed as (distance - 1) * 512 + length,
-## length 0 if none. An int, not a tuple: a tuple result is a heap object per call.
-fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int) int
-    if pos + MINLEN > n
-        return 0
+## The longest earlier match for `pos` of at least `minl` bytes, packed as
+## (distance - 1) * 512 + length, 0 if none. An int, not a tuple: a tuple result is
+## a heap object per call. A candidate is first tested at the byte that would make
+## it beat the best so far, so most cost one compare.
+## A match one byte shorter at under 1/128 of the distance replaces the longest
+## (LZMA's fast-mode rule): its distance costs about 7 bits less.
+fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, minl int, lw int) int
     limit := MAXLEN.min(n - pos)
-    mut best := 0
+    if pos + MINLEN > n or limit < minl
+        return 0
+    mut best := minl - 1
     mut bd := 0
+    mut gl := 0
+    mut gd := 0
+    mut bg := -1000
     mut cand := head[hash4(d, pos)].to_int()
     mut tries := depth
+    mut want := d[pos.wrapping_add(best)]
     while cand > 0 and tries > 0
-        c := cand - 1
-        if d[c + best] == d[pos + best]
+        c := cand.wrapping_sub(1)
+        if d[c.wrapping_add(best)] == want
             l := match_len(d, c, pos, limit)
             if l > best
                 best = l
-                bd = pos - c - 1
+                bd = pos.wrapping_sub(c).wrapping_sub(1)
+                g := l * lw - bits_of(bd + 1)
+                if g >= bg
+                    bg = g
+                    gl = l
+                    gd = bd
                 if l >= limit
                     break
+                want = d[pos.wrapping_add(best)]
         cand = prev[c].to_int()
-        tries -= 1
-    bd.shl(9) + best
+        tries = tries.wrapping_sub(1)
+    if best < minl
+        return 0
+    gd.shl(9) + gl
 
+## The longest repeat at `pos` of at least 2 bytes, packed as length * 4 + index,
+## 0 if none.
+fn find_rep(d List[u8], reps List[int], pos int, limit int) int
+    mut out := 0
+    if limit < 2
+        return 0
+    mut k := 0
+    while k < 4
+        r := pos.wrapping_sub(reps[k]).wrapping_sub(1)
+        # a repeat needs 2 bytes: most positions fail the first two compares
+        if r >= 0 and d[r] == d[pos] and d[r.wrapping_add(1)] == d[pos.wrapping_add(1)]
+            l := match_from(d, r, pos, 2, limit)
+            if l.shl(2) > out
+                out = l.shl(2).wrapping_add(k)
+        k = k.wrapping_add(1)
+    out
+
+## The bit length of v >= 0 (0 for 0).
+fn bits_of(v int) int
+    mut n := 0
+    mut t := v
+    if t >= 65536
+        t = t.shr(16)
+        n += 16
+    if t >= 256
+        t = t.shr(8)
+        n += 8
+    if t >= 16
+        t = t.shr(4)
+        n += 4
+    n + BITS16[t]
+
+BITS16 := [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4]
+
+## The best step at `pos` for the lazy parser if its gain beats `thr`, packed as
+## (gain + 512) * 2^40 + code * 512 + length (code as in Enc.emit: 0..3 a repeat,
+## 4 + distance - 1 a match), or -1. The gain is 4 per byte less the distance's bit
+## length, so a repeat beats a normal match a few bytes longer. The repeats are
+## tried first, so the match search starts at the length that could beat them.
+fn best_at(
+    d List[u8],
+    prev List[u32],
+    head List[u32],
+    reps List[int],
+    pos int,
+    n int,
+    depth int,
+    lw int,
+    thr int,
+) int
+    limit := MAXLEN.min(n - pos)
+    rp := find_rep(d, reps, pos, limit)
+    mut g := thr
+    mut out := -1
+    if rp > 0
+        rl := rp.shr(2)
+        ri := rp.bit_and(3)
+        rg := rl * lw - (if ri == 0 then 0 else 1)
+        if rg > g
+            g = rg
+            out = ri.shl(9) + rl
+    # a match pays lw / 2 more than a repeat for its distance code, so it gains at
+    # most lw * l - 1 - lw / 2
+    repb := lw.shr(1)
+    minl := MINLEN.max((g + 1 + repb) / lw + 1)
+    t := find(d, prev, head, pos, n, depth, minl, lw)
+    ml := t.bit_and(511)
+    if ml >= MINLEN
+        md := t.shr(9)
+        mg := ml * lw - bits_of(md + 1) - repb
+        if mg > g
+            g = mg
+            out = (md + 4).shl(9) + ml
+    if out < 0
+        return -1
+    (g + 512).shl(40) + out
+
+LAZY_NICE := 32
+
+## Order-0 entropy of `d` in 1/16 bit per byte, from a byte histogram, with log2 to
+## 1/16 by the top five bits (LOG16).
+fn entropy16(d List[u8]) int
+    n := d.len()
+    if n == 0
+        return 128
+    mut h := [0 for _ in 0..256]
+    mut i := 0
+    while i < n
+        b := d[i].to_int()
+        h[b] = h[b] + 1
+        i = i.wrapping_add(1)
+    mut sum := 0
+    mut k := 0
+    while k < 256
+        c := h[k]
+        if c > 0
+            sum += c * (log16(n) - log16(c))
+        k += 1
+    sum / n
+
+fn log16(x int) int
+    b := bits_of(x)
+    m := if b >= 5 then x.shr(b - 5) else x.shl(5 - b)
+    16 * (b - 1) + LOG16[m - 16]
+
+LOG16 := [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]
+
+## Levels 1 to 6: chain depth (candidates per search) and lazy steps (positions
+## after a match's start tried for a better one, each searched at a quarter of
+## the depth).
 fn depth_of(level int) int
     if level <= 1
         return 4
@@ -398,15 +528,18 @@ fn depth_of(level int) int
     if level == 3
         return 16
     if level == 4
-        return 32
+        return 24
     if level == 5
-        return 64
-    if level == 6
-        return 128
-    256
+        return 40
+    64
+
+fn lazy_of(level int) int
+    if level <= 3
+        return 1
+    2
 
 ## Compresses `d` to a self-contained range-coded block; level 1-6 parse greedily or
-## lazily with deeper searches, level 9 parses optimally (compress_opt).
+## lazily with deeper searches (depth_of, lazy_of), level 9 parses optimally (compress_opt).
 ## Level 9 with its own search depths: `depth` candidates per position, `skip`
 ## for the positions inside a long match that is taken whole (the bench knobs
 ## CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP; the defaults are what `compress` uses).
@@ -417,97 +550,69 @@ pub fn compress(d List[u8], level int) List[u8]
     if level >= 9
         return compress_opt(d, 32, 8)
     n := d.len()
-    depth := depth_of(level)
-    lazy := level >= 3
+    lazy := lazy_of(level)
+    # Low-entropy blocks (delta-filtered pixels and samples, under 3 bits a byte) are
+    # mostly short matches: there a longer search and a gain that weighs length over
+    # distance pack smaller; text and code, at 4 to 6 bits, gain from the opposite.
+    low := entropy16(d) < 48
+    depth := if low then depth_of(level) * 13 / 8 else depth_of(level)
+    lw := if low then 8 else 4
+    lazyb := lw * 3 / 4
+    pdepth := depth.shr(2).max(1)
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
     mut head := [(0).to_u32() for _ in 0..HSIZE]
     mut prev := [(0).to_u32() for _ in 0..n]
     mut reps := [0, 0, 0, 0]
     mut pos := 0
+    mut nxt := 0
     mut state := 0
-    mut have := false
-    mut l1 := 0
-    mut d1 := 0
     mut miss := 0
     while pos < n
-        if not have
-            # after a long run of literals, search every 2nd and then every 4th position
-            if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
-                t := find(d, prev, head, pos, n, depth)
-                l1 = t.bit_and(511)
-                d1 = t.shr(9)
+        while nxt < pos
+            ins(mut head, mut prev, d, nxt, n)
+            nxt = nxt.wrapping_add(1)
+        mut t := -1
+        # after a long run of literals, search every 2nd and then every 4th position
+        if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
+            t = best_at(d, prev, head, reps, pos, n, depth, lw, -1000)
+        if t < 0
+            mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
+            code := if mb == d[pos].to_int() then -2 else -1
+            state = e.emit(d, pos, state, mut reps, code, 1)
+            if code == -1
+                miss += 1
             else
-                l1 = 0
-        have = false
-        ps := pos.bit_and(3)
-        limit := MAXLEN.min(n - pos)
-        mut ri := -1
-        mut rl := 0
-        for k in 0..4
-            r := pos - reps[k] - 1
-            # a repeat needs 2 bytes: most positions fail the first two compares
-            if r >= 0 and limit >= 2 and d[r] == d[pos] and d[r + 1] == d[pos + 1]
-                l := match_from(d, r, pos, 2, limit)
-                if l > rl
-                    rl = l
-                    ri = k
-        ins(mut head, mut prev, d, pos, n)
-        if rl >= 2 and rl + 1 >= l1
-            e.bit(IS_MATCH + state * 4 + ps, 1)
-            e.bit(IS_REP + state, 1)
-            if ri == 0
-                e.bit(IS_G0 + state, 0)
-                e.bit(IS_LONG + state * 4 + ps, 1)
-            else
-                e.bit(IS_G0 + state, 1)
-                if ri == 1
-                    e.bit(IS_G1 + state, 0)
-                else
-                    e.bit(IS_G1 + state, 1)
-                    e.bit(IS_G2 + state, ri - 2)
-                rep_front(mut reps, ri)
-            e.mlen(LEN_REP, rl - 2, ps)
-            for k in 1..rl
-                ins(mut head, mut prev, d, pos + k, n)
-            pos += rl
-            state = after_rep(state)
-            miss = 0
-            continue
-        if l1 >= MINLEN
-            if lazy and l1 < 32 and pos + 1 < n
-                t2 := find(d, prev, head, pos + 1, n, depth)
-                if t2.bit_and(511) > l1 + 1
-                    l1 = t2.bit_and(511)
-                    d1 = t2.shr(9)
-                    have = true
-            if not have
-                e.bit(IS_MATCH + state * 4 + ps, 1)
-                e.bit(IS_REP + state, 0)
-                e.mlen(LEN_MATCH, l1 - 2, ps)
-                e.dist(l1 - 2, d1)
-                for k in 1..l1
-                    ins(mut head, mut prev, d, pos + k, n)
-                pos += l1
-                rep_push(mut reps, d1)
-                state = after_match(state)
                 miss = 0
-                continue
-        mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
-        if mb == d[pos].to_int()
-            e.bit(IS_MATCH + state * 4 + ps, 1)
-            e.bit(IS_REP + state, 1)
-            e.bit(IS_G0 + state, 0)
-            e.bit(IS_LONG + state * 4 + ps, 0)
             pos += 1
-            state = after_short(state)
-            miss = 0
             continue
-        e.bit(IS_MATCH + state * 4 + ps, 0)
-        prevb := if pos > 0 then d[pos - 1].to_int() else 0
-        e.lit(prevb, d[pos].to_int(), mb, state >= 7)
-        pos += 1
-        state = after_lit(state)
-        miss += 1
+        mut start := pos
+        mut p := pos
+        mut step := 0
+        # a repeat is taken at once: deferring it for a longer match at a new distance
+        # loses the repeat distances that structured data (tables, relocations) lives on
+        while step < lazy
+            and t.bit_and(511) < LAZY_NICE
+            and p + 1 < n
+            and t.shr(9).bit_and(2147483647) >= 4
+            p += 1
+            step += 1
+            while nxt < p
+                ins(mut head, mut prev, d, nxt, n)
+                nxt = nxt.wrapping_add(1)
+            t2 := best_at(d, prev, head, reps, p, n, pdepth, lw, t.shr(40) - 512 + step * lazyb)
+            if t2 >= 0
+                t = t2
+                start = p
+                step = 0
+        while pos < start
+            mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
+            code := if mb == d[pos].to_int() then -2 else -1
+            state = e.emit(d, pos, state, mut reps, code, 1)
+            pos += 1
+        l := t.bit_and(511)
+        state = e.emit(d, pos, state, mut reps, t.shr(9).bit_and(2147483647), l)
+        pos += l
+        miss = 0
     for _ in 0..5
         e.shift_low()
     e.out
@@ -883,16 +988,18 @@ fn step_state(s int, mut nr List[int], j int, at int, code int) int
 ## into cl/cd as (length, distance - 1) and returns how many. `cut` bounds the
 ## nodes visited. Positions are stored plus one so that 0 is "none".
 fn bhash(d List[u8], pos int) int
-    v := d[pos].to_int()
-        + d[pos + 1].to_int().shl(8)
-        + d[pos + 2].to_int().shl(16)
-        + d[pos + 3].to_int().shl(24)
-    (v * 789008181).shr(30).bit_and(BMASK)
+    # v3 < 2^24 and v4 < 2^32, so v * 789008181 < 2^62: the wrapping operations here
+    # never wrap. The 4-byte hash (BMASK) in the high bits, the 3-byte one in the low 16.
+    v3 := d[pos]
+        .to_int()
+        .wrapping_add(d[pos.wrapping_add(1)].to_int().shl(8))
+        .wrapping_add(d[pos.wrapping_add(2)].to_int().shl(16))
+    v4 := v3.wrapping_add(d[pos.wrapping_add(3)].to_int().shl(24))
+    h := v4.wrapping_mul(789008181).shr(30).bit_and(BMASK)
+    h.shl(16).bit_or(v3.wrapping_mul(789008181).shr(14).bit_and(65535))
 
-fn hash3(d List[u8], pos int) int
-    v := d[pos].to_int() + d[pos + 1].to_int().shl(8) + d[pos + 2].to_int().shl(16)
-    (v * 789008181).shr(14).bit_and(65535)
-
+## In bt_find and bt_insert positions are under 2^40, so 2 * c + 1, pos - c - 1 and
+## c + l (l <= limit <= MAXLEN) never wrap.
 fn bt_find(
     d List[u8],
     mut bhead List[u32],
@@ -904,49 +1011,55 @@ fn bt_find(
     mut cl List[int],
     mut cd List[int],
 ) int
-    h := bhash(d, pos)
-    mut cur := bhead[h].to_int()
-    bhead[h] = (pos + 1).to_u32()
-    mut ptr0 := 2 * pos + 1
-    mut ptr1 := 2 * pos
+    hh := bhash(d, pos)
+    h := hh.shr(16)
+    k3 := hh.bit_and(65535)
+    me := pos.wrapping_add(1).to_u32()
+    mut cu := bhead[h]
+    bhead[h] = me
+    mut ptr0 := pos.wrapping_mul(2).wrapping_add(1)
+    mut ptr1 := pos.wrapping_mul(2)
     mut len0 := 0
     mut len1 := 0
     mut best := 1
     mut nc := 0
     # the nearest earlier 3 bytes, for the short matches the 4-byte tree can't see
-    k3 := hash3(d, pos)
-    c3 := h3[k3].to_int() - 1
-    h3[k3] = (pos + 1).to_u32()
-    if c3 >= 0 and d[c3] == d[pos] and d[c3 + 1] == d[pos + 1] and d[c3 + 2] == d[pos + 2]
+    c3 := h3[k3].to_int().wrapping_sub(1)
+    h3[k3] = me
+    if c3 >= 0
+        and d[c3] == d[pos]
+        and d[c3.wrapping_add(1)] == d[pos.wrapping_add(1)]
+        and d[c3.wrapping_add(2)] == d[pos.wrapping_add(2)]
         best = match_from(d, c3, pos, 3, limit)
         cl[0] = best
-        cd[0] = pos - c3 - 1
+        cd[0] = pos.wrapping_sub(c3).wrapping_sub(1)
         nc = 1
     mut left := cut
-    while cur > 0 and left > 0
-        c := cur - 1
-        left -= 1
+    while left > 0 and cu.to_int() > 0
+        c := cu.to_int().wrapping_sub(1)
+        left = left.wrapping_sub(1)
         l := match_from(d, c, pos, len0.min(len1), limit)
         if l > best
             best = l
             cl[nc] = l
-            cd[nc] = pos - c - 1
-            nc += 1
+            cd[nc] = pos.wrapping_sub(c).wrapping_sub(1)
+            nc = nc.wrapping_add(1)
         if l >= GOOD
             left = left.min(2)
+        c2 := c.wrapping_mul(2)
         if l >= limit
-            son[ptr1] = son[2 * c]
-            son[ptr0] = son[2 * c + 1]
+            son[ptr1] = son[c2]
+            son[ptr0] = son[c2.wrapping_add(1)]
             return nc
-        if d[c + l] < d[pos + l]
-            son[ptr1] = cur.to_u32()
-            ptr1 = 2 * c + 1
-            cur = son[ptr1].to_int()
+        if d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+            son[ptr1] = cu
+            ptr1 = c2.wrapping_add(1)
+            cu = son[ptr1]
             len1 = l
         else
-            son[ptr0] = cur.to_u32()
-            ptr0 = 2 * c
-            cur = son[ptr0].to_int()
+            son[ptr0] = cu
+            ptr0 = c2
+            cu = son[ptr0]
             len0 = l
     son[ptr0] = (0).to_u32()
     son[ptr1] = (0).to_u32()
@@ -963,34 +1076,37 @@ fn bt_insert(
     limit int,
     cut int,
 )
-    h := bhash(d, pos)
-    mut cur := bhead[h].to_int()
-    bhead[h] = (pos + 1).to_u32()
-    h3[hash3(d, pos)] = (pos + 1).to_u32()
-    mut ptr0 := 2 * pos + 1
-    mut ptr1 := 2 * pos
+    hh := bhash(d, pos)
+    h := hh.shr(16)
+    me := pos.wrapping_add(1).to_u32()
+    mut cu := bhead[h]
+    bhead[h] = me
+    h3[hh.bit_and(65535)] = me
+    mut ptr0 := pos.wrapping_mul(2).wrapping_add(1)
+    mut ptr1 := pos.wrapping_mul(2)
     mut len0 := 0
     mut len1 := 0
     mut left := cut
-    while cur > 0 and left > 0
-        c := cur - 1
-        left -= 1
+    while left > 0 and cu.to_int() > 0
+        c := cu.to_int().wrapping_sub(1)
+        left = left.wrapping_sub(1)
         l := match_from(d, c, pos, len0.min(len1), limit)
         if l >= GOOD
             left = left.min(2)
+        c2 := c.wrapping_mul(2)
         if l >= limit
-            son[ptr1] = son[2 * c]
-            son[ptr0] = son[2 * c + 1]
+            son[ptr1] = son[c2]
+            son[ptr0] = son[c2.wrapping_add(1)]
             return
-        if d[c + l] < d[pos + l]
-            son[ptr1] = cur.to_u32()
-            ptr1 = 2 * c + 1
-            cur = son[ptr1].to_int()
+        if d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+            son[ptr1] = cu
+            ptr1 = c2.wrapping_add(1)
+            cu = son[ptr1]
             len1 = l
         else
-            son[ptr0] = cur.to_u32()
-            ptr0 = 2 * c
-            cur = son[ptr0].to_int()
+            son[ptr0] = cu
+            ptr0 = c2
+            cu = son[ptr0]
             len0 = l
     son[ptr0] = (0).to_u32()
     son[ptr1] = (0).to_u32()
