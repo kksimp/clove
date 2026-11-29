@@ -5,9 +5,10 @@
 ## table), and the literal/length symbols alternate between two independent states so the
 ## decoder runs two dependency chains. Extra bits live in a separate forward stream.
 ##
-## Block layout: VERSION byte; the normalised counts (per symbol a 4-bit bit length and
-## the bits under the leading one, literal/length alphabet then distances), padded to a
-## byte; u32 length M of the state stream; the state stream (M bytes: the three starting
+## Block layout: VERSION byte (3 since CLV6); the normalised counts of the literal/length
+## alphabet, then of the distances, each as a used bit and, when used, per symbol a 4-bit
+## bit length and the bits under the leading one, a zero followed by a 4-bit count of
+## further zeros; padded to a byte; varint (LEB128) length M of the state stream; the state stream (M bytes: the three starting
 ## states, then the state-transition bits in decode order, little-endian); the extra-bits
 ## stream to the end of the block. The encoder walks the tokens backwards, so the decoder
 ## reads both streams forwards and ends with all three states at 0.
@@ -20,7 +21,7 @@ WINDOW := 1048576
 NLIT := 289
 NDIST := 42
 EOB := 256
-VERSION := 2
+VERSION := 3
 LL := 12
 TL := 4096
 LD := 10

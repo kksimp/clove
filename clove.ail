@@ -1604,6 +1604,24 @@ fn same_file(a str, b str) bool ! fs.IoError
         if rep > 1
             assert(parse_head(h, "mem")?.codec != 0)
 
+@test fn fast_blocks_round_trip_with_compact_headers()
+    # Short and literal-only inputs leave alphabets unused, so the header's used bits and
+    # zero runs are exercised; the CLV6 header must keep a 1,000-byte text under 700 bytes.
+    for n in [1, 2, 17, 100, 1000, 70000]
+        d := test_bytes(n, n).to_list()
+        c := fast.compress(d, 8)
+        assert_eq(fast.decompress(c, n), d)
+    lits := b"abcdefghijklmnopqrstuvwxyz0123456789".to_list()
+    assert_eq(fast.decompress(fast.compress(lits, 8), lits.len()), lits)
+    mut text := List[u8]()
+    while text.len() < 1000
+        text.extend(b"fn main() !\n    print(\"hello {n}\")\n    for x in xs\n".to_list())
+        text.extend(test_bytes(7, text.len()).to_list())
+    t := text[0..1000]
+    c := fast.compress(t, 8)
+    assert(c.len() < 700)
+    assert_eq(fast.decompress(c, 1000), t)
+
 @test fn unsafe_names_are_refused()
     for n in [
         "/etc/passwd",

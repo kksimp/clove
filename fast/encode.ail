@@ -65,6 +65,31 @@ fn Bits.finish(mut self)
         self.acc = 0
         self.n = 0
 
+## One alphabet's normalised counts: a used bit, then per symbol a 4-bit bit length and
+## the bits under the leading one; a zero is followed by 4 bits of further zeros (0..15).
+fn put_counts(mut hw Bits, cnt List[int])
+    mut used := false
+    for c in cnt
+        if c > 0
+            used = true
+    hw.put(if used then 1 else 0, 1)
+    if not used
+        return
+    mut i := 0
+    while i < cnt.len()
+        c := cnt[i]
+        bl := bitlen(c)
+        hw.put(bl, 4)
+        i += 1
+        if bl > 1
+            hw.put(c - (1).shl(bl - 1), bl - 1)
+        if bl == 0
+            mut run := 0
+            while run < 15 and i < cnt.len() and cnt[i] == 0
+                run += 1
+                i += 1
+            hw.put(run, 4)
+
 ## The block for a parse: header, tANS state stream, extra-bits stream (layout in fast.ail).
 fn encode(tk Toks) List[u8]
     toks := tk.toks
@@ -113,12 +138,8 @@ fn encode(tk Toks) List[u8]
     mut head_out := List[u8]()
     head_out.push(VERSION.to_u8())
     mut hw := Bits(out: head_out, acc: 0, n: 0)
-    for i in 0..NLIT + NDIST
-        c := if i < NLIT then lcnt[i] else dcnt[i - NLIT]
-        bl := bitlen(c)
-        hw.put(bl, 4)
-        if bl > 1
-            hw.put(c - (1).shl(bl - 1), bl - 1)
+    put_counts(mut hw, lcnt)
+    put_counts(mut hw, dcnt)
     hw.finish()
     mut mw := Bits(out: List[u8](), acc: 0, n: 0)
     mw.put(xa0 - TL, LL)
@@ -140,11 +161,11 @@ fn encode(tk Toks) List[u8]
             xw.put(dists[i] - dist_base(dc), dist_extra(dc))
     xw.finish()
     mut res := hw.out
-    mlen := mw.out.len()
-    res.push(mlen.bit_and(255).to_u8())
-    res.push(mlen.shr(8).bit_and(255).to_u8())
-    res.push(mlen.shr(16).bit_and(255).to_u8())
-    res.push(mlen.shr(24).bit_and(255).to_u8())
+    mut mlen := mw.out.len()
+    while mlen >= 128
+        res.push((mlen.bit_and(127) + 128).to_u8())
+        mlen = mlen.shr(7)
+    res.push(mlen.to_u8())
     res.extend(mw.out)
     res.extend(xw.out)
     res
