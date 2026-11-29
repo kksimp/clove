@@ -92,7 +92,7 @@ so no earlier block is decoded.
 - **Under three bytes** no trigram exists, so every text block is a candidate and is scanned.
 - **Binary data.** A block holding a NUL byte is skipped unless `-a`; `--json` reports the count as
   `skipped_binary`. Text in UTF-16 or other NUL-bearing encodings therefore needs `-a`.
-- **Lines.** A line ends at `\n`. One hit per line; `line` counts from 1 and comes from the newline counts,
+- **Lines.** A line ends at `\n` or at the end of its file. One hit per line; `line` counts from 1 and comes from the newline counts,
   `offset` is the match's byte offset in the file. Lines longer than a block are cut at the block
   and its successor, and the text shown is at most 512 bytes around the match.
 - **Report.** `--json` gives `blocks` (the blocks of the files searched, a block shared by several
