@@ -233,7 +233,6 @@ fn code_block(
     stride int,
     engine int,
     trade int,
-    alone bool,
     odepth int,
     oskip int,
 ) Coded
@@ -251,13 +250,12 @@ fn code_block(
     if not probe.incompressible(blk)
         small := n < SMALL_BLOCK
         c := if kind
-            == 0 then code_src(blk, engine, kind, trade, small, alone, odepth, oskip) else code_src(
+            == 0 then code_src(blk, engine, kind, trade, small, odepth, oskip) else code_src(
                 exe.filter(blk, kind, true),
                 engine,
                 kind,
                 trade,
                 small,
-                alone,
                 odepth,
                 oskip,
             )
@@ -272,21 +270,17 @@ fn code_block(
             return Coded(payload: bytes.from_list(described(stride, c2)), eng: codec_of(used2) + 48)
     best
 
+## Percent cm must save over fast and opt on a short block in fast and opt modes.
+CM_EDGE := 3
+
 ## `src` (a block, filtered) through the engine; the engine byte is the codec only. A
-## small block (a small input, or the stream's tail) tries fast and opt, and cm when it is
-## all the data (`alone`: cm's model tables cost about 150 MB), and keeps the smallest.
+## small block (a small input, or the stream's tail: only a stream's last block is short)
+## tries fast, opt and cm and keeps the smallest, whatever the batch or thread count. In
+## fast and opt modes cm must be CM_EDGE percent smaller, so a few bytes do not make the
+## block slow to decode; cm's model tables cost about 150 MB, once per archive.
 ## max: pick.ail codes the block with fast first and runs cm only when cm is predicted to
 ## beat fast by more than `trade` percent.
-fn code_src(
-    src List[u8],
-    engine int,
-    kind int,
-    trade int,
-    small bool,
-    alone bool,
-    odepth int,
-    oskip int,
-) Coded
+fn code_src(src List[u8], engine int, kind int, trade int, small bool, odepth int, oskip int) Coded
     if small
         mut c := fast.compress(src, 8)
         mut used := 4
@@ -294,11 +288,10 @@ fn code_src(
         if l.len() < c.len()
             c = l
             used = 3
-        if alone
-            m := cm.compress(src, kind)
-            if m.len() < c.len()
-                c = m
-                used = 1
+        m := cm.compress(src, kind)
+        if (if engine == 1 then m.len() < c.len() else m.len() * 100 <= c.len() * (100 - CM_EDGE))
+            c = m
+            used = 1
         return Coded(payload: bytes.from_list(c), eng: codec_of(used))
     if engine == 1
         mut used := engine
@@ -306,9 +299,7 @@ fn code_src(
         return Coded(payload: bytes.from_list(c), eng: codec_of(used))
     Coded(payload: bytes.from_list(code(src, engine, kind, odepth, oskip)), eng: codec_of(engine))
 
-## Packs `data` (see above); `alone`: it is the whole stream and one small block, so cm
-## joins the small-block trial.
-fn pack(data bytes, bsize int, engine int, trade int, kinds List[int], alone bool) Packed
+fn pack(data bytes, bsize int, engine int, trade int, kinds List[int]) Packed
     nb := nblocks(data.len(), bsize)
     od := opt_depths()
     # Locals, not `od.0` in the loop: a field access there makes `par for` run in order (conc.par.13).
@@ -345,7 +336,7 @@ fn pack(data bytes, bsize int, engine int, trade int, kinds List[int], alone boo
             ) then 0 else dpick
             # The block is stored as a slice of `data` unless coding shrinks it; no copy of
             # it is held through the engine call.
-            r := code_block(blk, kind, stride, engine, trade, alone, odepth, oskip)
+            r := code_block(blk, kind, stride, engine, trade, odepth, oskip)
             engs[i] = r.eng
             parts[i] = if r.eng == 0 then data[s..e] else r.payload
         first = last
@@ -1090,10 +1081,7 @@ fn Writer.room(self) int
 ## appends the packed blocks to the temporary file one by one.
 fn Writer.pack_out(mut self, data bytes) ! fs.IoError
     nb := nblocks(data.len(), self.bsize)
-    # The stream is one small block only when this is its first and last batch; a short
-    # tail batch is not alone (a batch's bounds follow the thread count, the bytes must not).
-    alone := self.flushed == 0 and data.len() < SMALL_BLOCK
-    p := pack(data, self.bsize, self.engine, self.trade, self.kinds[0..nb], alone)
+    p := pack(data, self.bsize, self.engine, self.trade, self.kinds[0..nb])
     for q in p.parts
         fs.append_bytes(self.tmp, q)?
     self.clens.extend(p.clens)
@@ -2985,7 +2973,7 @@ fn cmd_bench(path str, bsize int, engine int, trade int) ! CloveError | fs.IoErr
     nb := nblocks(data.len(), bsize)
     kind := exe.detect(data)
     t0 := time.now_ms()
-    p := pack(data, bsize, engine, trade, [kind for _ in 0..nb], data.len() < SMALL_BLOCK)
+    p := pack(data, bsize, engine, trade, [kind for _ in 0..nb])
     mut all := List[u8]()
     for q in p.parts
         all.extend(byte_list(q))
