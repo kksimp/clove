@@ -263,6 +263,73 @@ fn x86_wide(d List[u8], enc bool, base int) List[u8]
         i += 1
     out
 
+## `x86_wide` on `d[lo..hi]` written into `out` (a copy of `d`) in place: positions are
+## positions in `d`, and only converted fields are written, so a block with little code
+## costs one scan.
+fn x86_wide_in(d List[u8], mut out List[u8], lo int, hi int, enc bool)
+    mut i := lo
+    while i < hi
+        op := d[i].to_int()
+        if (op == 72 or op == 76)
+            and i + 7 <= hi
+            and rip_op(d[i + 1].to_int())
+            and d[i + 2].to_int().bit_and(199) == 5
+            p := i + 3
+            v := d[p].to_int()
+                + d[p + 1].to_int().shl(8)
+                + d[p + 2].to_int().shl(16)
+                + d[p + 3].to_int().shl(24)
+            w := (if enc then v + i + 7 else v - i - 7).bit_and(4294967295)
+            for k in 0..4
+                out[p + k] = w.shr(8 * k).bit_and(255).to_u8()
+            i += 7
+            continue
+        if (op == 232 or op == 233) and i + 5 <= hi
+            top := d[i + 4].to_int()
+            if top == 0 or top == 255
+                v := d[i + 1].to_int()
+                    + d[i + 2].to_int().shl(8)
+                    + d[i + 3].to_int().shl(16)
+                    + (if top == 255 then 16777216 else 0)
+                p := i + 5
+                w := (if enc then v + p else v - p).bit_and(33554431)
+                out[i + 1] = w.bit_and(255).to_u8()
+                out[i + 2] = w.shr(8).bit_and(255).to_u8()
+                out[i + 3] = w.shr(16).bit_and(255).to_u8()
+                out[i + 4] = (if w.shr(24) == 1 then 255 else 0).to_u8()
+            i += 5
+            continue
+        i += 1
+
+## `arm64` with ADRP on `d[lo..hi]` (lo 4-aligned) written into `out` in place.
+fn arm64_in(d List[u8], mut out List[u8], lo int, hi int, enc bool)
+    mut i := lo
+    while i + 4 <= hi
+        w := d[i].to_int()
+            + d[i + 1].to_int().shl(8)
+            + d[i + 2].to_int().shl(16)
+            + d[i + 3].to_int().shl(24)
+        mut w2 := -1
+        if w.shr(26) == 37
+            imm := w.bit_and(67108863)
+            w2 = (if enc then imm + i / 4 else imm - i / 4).bit_and(67108863) + 2483027968
+        elif w.bit_and(2667577344) == 2415919104
+            imm := w.shr(5).bit_and(524287).shl(2) + w.shr(29).bit_and(3)
+            v := (if enc then imm + i.shr(12) else imm - i.shr(12)).bit_and(2097151)
+            w2 = w.bit_and(2667577375) + v.bit_and(3).shl(29) + v.shr(2).shl(5)
+        if w2 >= 0
+            for k in 0..4
+                out[i + k] = w2.shr(8 * k).bit_and(255).to_u8()
+        i += 4
+
+## Filter X86W or ARM64W on `d[lo..hi]`, written into `out` (a copy of `d`) in place, with
+## targets as positions in `d`. The same bytes as `filter_at(d[lo..hi], kind, enc, lo)`.
+pub fn filter_in(d List[u8], mut out List[u8], lo int, hi int, kind int, enc bool)
+    if kind == X86W
+        x86_wide_in(d, mut out, lo, hi, enc)
+    elif kind == ARM64W
+        arm64_in(d, mut out, lo, hi, enc)
+
 ## Applies (enc) or undoes (not enc) filter `kind` on one block.
 pub fn filter(d List[u8], kind int, enc bool) List[u8]
     if kind == X86
@@ -413,3 +480,39 @@ fn code_like(n int, arm bool) List[u8]
     assert_eq(filter(f, ARM64W, false), d)
     # ADRP bits are untouched by the plain ARM64 filter
     assert_eq(filter(d, ARM64, true), d)
+
+@test fn in_place_filters_match_the_copying_ones()
+    mut d := sample(20000, 8)
+    for k in 0..300
+        d.extend([(232).to_u8(), (k % 256).to_u8(), (1).to_u8(), (0).to_u8(), (0).to_u8()])
+        d.extend([
+            (72).to_u8(),
+            (141).to_u8(),
+            (13).to_u8(),
+            (k % 256).to_u8(),
+            (2).to_u8(),
+            (0).to_u8(),
+            (0).to_u8(),
+        ])
+        w := 2483027968 + k
+        d.extend([
+            w.bit_and(255).to_u8(),
+            w.shr(8).bit_and(255).to_u8(),
+            w.shr(16).bit_and(255).to_u8(),
+            w.shr(24).to_u8(),
+        ])
+        a := 2415919105 + k.shl(5)
+        d.extend([
+            a.bit_and(255).to_u8(),
+            a.shr(8).bit_and(255).to_u8(),
+            a.shr(16).bit_and(255).to_u8(),
+            a.shr(24).to_u8(),
+        ])
+    for kind in [X86W, ARM64W]
+        for lo in [0, 4096, 8192]
+            hi := d.len() - 3
+            for enc in [true, false]
+                mut out := [d[k] for k in 0..d.len()]
+                filter_in(d, mut out, lo, hi, kind, enc)
+                assert_eq(out[lo..hi], filter_at(d[lo..hi], kind, enc, lo))
+                assert_eq(out[0..lo], d[0..lo])

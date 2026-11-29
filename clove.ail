@@ -283,14 +283,29 @@ fn cm_runs(blk List[u8], pl List[int]) List[int]
         lo += len
     out
 
-## Drops the delta segments that lose the quick trial (delta_wins) for an lz engine. When
+## For fast: keeps the delta runs that filt.lz_keeps passes, judged from counts alone,
+## so fast codes each block once.
+fn fast_runs(blk List[u8], pl List[int]) List[int]
+    mut out := List[int]()
+    mut lo := 0
+    for j in 0..pl.len() / 2
+        len := pl[2 * j]
+        c := pl[2 * j + 1]
+        keep := c.bit_and(15) != 3 or filt.lz_keeps(blk[lo..lo + len], c.shr(4))
+        push_seg(mut out, len, if keep then c else 0)
+        lo += len
+    out
+
+## Drops the delta segments that lose the quick trial (delta_wins) for opt (fast takes
+## fast_runs). When
 ## delta runs remain beside other data, the whole block is tried too (whole_trial): a
 ## run can win alone yet lose the matches it had with the rest of the block (font
 ## tables: opt 2.7% bigger without this).
 fn trial(blk List[u8], pl List[int], engine int) List[int]
+    if engine == 4
+        return fast_runs(blk, pl)
     p1 := run_trial(blk, pl, engine)
-    # fast codes both ways itself in pack: there the trial would be the real thing
-    if not has_delta(p1) or p1.len() == 2 or engine == 4
+    if not has_delta(p1) or p1.len() == 2
         return p1
     whole_trial(blk, p1)
 
@@ -349,27 +364,17 @@ fn cm_kind(pl List[int]) int
 
 ## Applies (enc) or undoes the plan's filters, segment by segment.
 fn apply(blk List[u8], pl List[int], enc bool) List[u8]
-    if pl.len() == 2
-        # one segment: no pieces to cut and join
-        id := pl[1].bit_and(15)
-        if id == 3
-            return filt.delta(blk, pl[1].shr(4), enc)
-        if id == 4 or id == 5
-            return exe.filter_at(blk, id, enc, 0)
-        return blk
-    mut out := List[u8]()
+    # One copy of the block; each segment's filter writes into it in place.
+    mut out := [blk[k] for k in 0..blk.len()]
     mut lo := 0
     for j in 0..pl.len() / 2
         len := pl[2 * j]
         c := pl[2 * j + 1]
         id := c.bit_and(15)
-        piece := blk[lo..lo + len]
         if id == 3
-            out.extend(filt.delta(piece, c.shr(4), enc))
+            filt.delta_in(blk, mut out, lo, lo + len, c.shr(4), enc)
         elif id == 4 or id == 5
-            out.extend(exe.filter_at(piece, id, enc, lo))
-        else
-            out.extend(piece)
+            exe.filter_in(blk, mut out, lo, lo + len, id, enc)
         lo += len
     out
 
@@ -467,9 +472,9 @@ fn pack(data bytes, bsize int, engine int, kinds List[int], alone bool) Packed
             hint := kinds[i]
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
-            # Filters are chosen per segment from content (plan). lz engines settle each
-            # delta run with a quick trial and code the block once; cm (and fast, on a block
-            # with delta beside other data) codes it with and without its delta runs.
+            # Filters are chosen per segment from content (plan). fast settles each delta
+            # run from counts and opt with a quick trial, and both code the block once; cm
+            # codes it with and without its delta runs.
             pl0 := plan(blk, engine, hint)
             # cm: runs that repeat much are dropped, and a block with delta beside other
             # data takes the whole-block trial before cm codes it both ways.
@@ -509,9 +514,8 @@ fn pack(data bytes, bsize int, engine int, kinds List[int], alone bool) Packed
                     parts[i] = w
                     filts[i] = if f then 3 else 0
                     codecs[i] = codec_of(used)
-                # cm, and fast on a block with delta beside other data, code it both ways.
-                both := engine == 1 or (engine == 4 and pl.len() > 2)
-                if both and blk.len() >= SMALL_BLOCK and has_delta(pl)
+                # cm codes it both ways.
+                if engine == 1 and blk.len() >= SMALL_BLOCK and has_delta(pl)
                     p2 := no_delta(pl)
                     f2 := has_filter(p2)
                     c2 := code(

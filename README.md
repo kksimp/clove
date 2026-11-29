@@ -75,11 +75,13 @@ into absolute positions in the block; a segment gets one when calls in it repeat
 sections inside programs stay unfiltered and code inside tars is filtered (max keeps the file
 header's filter where there is one). The delta filter stores each byte as its difference from the
 byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or 8) comes from the
-order-0 entropy of the window, and a run grows into neighbouring segments it does not hurt. The
-fast and lz engines keep a delta run when a quick trial on its sample (fast, or lz level 1) codes
-at least 2% smaller, and, when it sits beside other data, when the whole block codes 2% smaller
-with it under the fast engine; max drops runs whose sample repeats much and codes the block both
-ways.
+order-0 entropy of the window, and a run grows into neighbouring segments it does not hurt. Fast
+keeps a delta run from counts alone, coding nothing extra: its sample must repeat more four-byte
+strings after delta (by 2% of positions, or by any amount when delta also cuts the order-0
+entropy under 85%). The opt engine keeps a delta run when a quick trial on its sample (lz level 1)
+codes at least 2% smaller, and, when it sits beside other data, when the whole block codes 2%
+smaller with it under the fast engine; max drops runs whose sample repeats much and codes the
+block both ways.
 
 CLV7 (from CLV6): whole-file dedup, a smaller head, no trailer on archives of one block or
 none, engine bit 7, and fast blocks of version 4. At `a`, files that share a size with another
