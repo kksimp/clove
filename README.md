@@ -128,11 +128,13 @@ It is the default engine (`-m fast`); `-m lz` is the range-coded LZ with a greed
   adaptive table per order; a direct order-0 model; and a match model that follows the
   longest recent repeat of the last 5 bytes and predicts its next bit. Nibble buckets of
   16 slots with a check word, so a hash collision clears a bucket instead of mixing contexts.
-- Mixer: two logistic mixers over 19 inputs (each history's logit and linear lean, the
-  order-0 and match predictions, a bias), weight sets chosen by the partial byte and by the
-  previous byte with the match state; a final two-weight mixer per bit position joins them;
-  online gradient learning.
+- Mixer: four logistic mixers over 19 inputs (each history's logit and linear lean, the
+  order-0 and match predictions, a bias), weight sets chosen by the partial byte, by the
+  previous byte with the match state, by the byte before that, and by the current word (in
+  machine code the column in a 4-byte word with the byte 4 back); a second layer of four
+  weights, its set chosen by the match state and the bit position, joins them; online
+  gradient learning.
 - SSE: two stages by order-0 and order-1 context.
 - Coder: carry-less 32-bit binary arithmetic coder, 12-bit probabilities.
-- Not yet: a shared learned prior across blocks, a second mixer layer by context, per-file
+- Not yet: a shared learned prior across blocks, per-file
   type detection.
