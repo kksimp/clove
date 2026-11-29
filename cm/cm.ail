@@ -12,16 +12,23 @@
 ## probability, so a context that has seen "0 0 0 1" and one that has seen
 ## "1 0 0 0" predict differently although both counted the same bits. Each
 ## history gives the mixers two inputs: its logit and, when it has been seen at
-## all, its linear lean. Two mixers weigh the inputs, one by the partial byte and
-## one by the previous byte and the match state; a final two-weight mixer per bit
-## position joins them; two SSE stages refine the result by order-0 and order-1
-## context. Each nibble bucket carries a check byte, so a hash collision clears
+## all, its linear lean. Four mixers weigh the inputs, selected by the partial
+## byte, by the previous byte and the match state, by the byte before that, and
+## by the current word (in machine code the column in a 4-byte word and the byte
+## 4 back); a final four-weight mixer, its weights selected by the match state
+## and the bit position, joins them; two SSE stages refine the result by order-0
+## and order-1 context. Each nibble bucket carries a check byte, so a hash collision clears
 ## the bucket instead of mixing two contexts' histories. Table sizes grow with
 ## the block (both sides know its length), so small blocks stay cheap.
 
 NORD := 8
 NIN := 19
 LIMIT := 255
+## Learning rates: the mixers' error multiplier, the final mixer's, and the SSE
+## step (a curve point moves 1/SSERATE of the way to the bit).
+MIXLR := 32
+FINLR := 4
+SSERATE := 64
 INIT := 1073741824
 NSTATES := 175
 ## The history tables stop growing at 2^TCAP slots per order (a slot is one byte).
@@ -176,11 +183,13 @@ fn apm_init(nctx int) List[u32]
 ##
 ##     0 c0   1 c4   2 c8   3 word0   4 word1   5 bitpos   6 mptr   7 mlen
 ##     8 mctx   9 sela   10 selb   11 dota   12 dotb   13 dotf   14 pmix
-##     17 nib   18 tbits   19 mbits   20 exe
+##     15 selc   16 seld   17 nib   18 tbits   19 mbits   20 exe
+##     21 dotc   22 dotd   23 the final weights in use
 ##     BKT 32 (8 bucket starts)   HV 40 (8 context hashes)   CUR 48 (8 states)
-##     ST 56 (19 mixer inputs)   WF 80 (16 final weights)   MSM 96 (64)
+##     ST 56 (19 mixer inputs)   MSM 96 (64)
 ##     O0 160 (256)   NEX 416 (350)   SM 768 (8 x 175 maps)   DT 2176 (1024)
 ##     STR 3200 (4096 stretch)   WA 7296 (19 x 256)   WB 12160 (19 x 1024)
+##     WC 31616 (19 x 256)   WD 36480 (19 x 1024)   WF 55936 (32 x 4 final weights)
 ##
 ## Beside it: `t` the history slots, `a1`/`a2` the SSE curves, `mtab` the match
 ## table and `buf` the bytes so far.
@@ -188,7 +197,6 @@ BKT := 32
 HV := 40
 CUR := 48
 ST := 56
-WF := 80
 MSM := 96
 O0 := 160
 NEX := 416
@@ -197,7 +205,10 @@ DT := 2176
 STR := 3200
 WA := 7296
 WB := 12160
-MSIZE := 31616
+WC := 31616
+WD := 36480
+WF := 55936
+MSIZE := 56064
 
 fn start_weight(k int) int
     if k % NIN < 1 + NORD or k % NIN >= 1 + 2 * NORD then 16000 else 4000
@@ -214,8 +225,8 @@ fn new_m(n int, exe int) List[int]
     m[18] = bits_for(n * 2, 12, TCAP)
     m[19] = bits_for(n, 10, 20)
     m[20] = exe
-    for i in 0..16
-        m[WF + i] = 32768
+    for i in 0..128
+        m[WF + i] = 16384
     for i in 0..64
         m[MSM + i] = INIT
     for i in 0..256
@@ -232,6 +243,10 @@ fn new_m(n int, exe int) List[int]
         m[WA + i] = start_weight(i)
     for i in 0..NIN * 1024
         m[WB + i] = start_weight(i)
+    for i in 0..NIN * 256
+        m[WC + i] = start_weight(i)
+    for i in 0..NIN * 1024
+        m[WD + i] = start_weight(i)
     m
 
 ## Bucket starts of the context models for the next nibble, and the slot within
@@ -299,21 +314,36 @@ fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]
     m[ST + 10] = 256
     sela := WA + c0 * NIN
     selb := WB + (c4.bit_and(255) + 256 * mb) * NIN
+    selc := WC + c4.shr(8).bit_and(255) * NIN
+    dsel := if m[20] == 0 then m[3].bit_and(1023) else buf.len().bit_and(3) * 256 + c4.shr(24)
+    seld := WD + dsel * NIN
     mut da := 0
     mut db := 0
+    mut dc := 0
+    mut dd := 0
     for k in 0..NIN
         x := m[ST + k]
         da += m[sela + k] * x
         db += m[selb + k] * x
+        dc += m[selc + k] * x
+        dd += m[seld + k] * x
     dota := (da / 65536).max(-2047).min(2047)
     dotb := (db / 65536).max(-2047).min(2047)
-    wfi := WF + bitpos * 2
-    dotf := ((m[wfi] * dota + m[wfi + 1] * dotb) / 65536).max(-2047).min(2047)
+    dotc := (dc / 65536).max(-2047).min(2047)
+    dotd := (dd / 65536).max(-2047).min(2047)
+    wfi := WF + (mb * 8 + bitpos) * 4
+    df := m[wfi] * dota + m[wfi + 1] * dotb + m[wfi + 2] * dotc + m[wfi + 3] * dotd
+    dotf := (df / 65536).max(-2047).min(2047)
     pmix := squash(dotf).max(1).min(4095)
     m[9] = sela
     m[10] = selb
     m[11] = dota
     m[12] = dotb
+    m[15] = selc
+    m[16] = seld
+    m[21] = dotc
+    m[22] = dotd
+    m[23] = wfi
     m[13] = dotf
     m[14] = pmix
     # SSE: each stage interpolates its context's curve at pmix's logit.
@@ -346,28 +376,42 @@ fn update(
     pmix := m[14]
     # A step is (input * error + 32768) / 65536 with inputs within +-2047, so an
     # error within +-16 moves no weight: those loops are skipped, same bytes.
-    ea := (y.shl(12) - squash(dota)) * 6
+    ea := (y.shl(12) - squash(dota)) * MIXLR
     if ea > 16 or ea < -16
         for k in 0..NIN
             m[sela + k] += (m[ST + k] * ea + 32768) / 65536
-    eb := (y.shl(12) - squash(dotb)) * 6
+    eb := (y.shl(12) - squash(dotb)) * MIXLR
     if eb > 16 or eb < -16
         for k in 0..NIN
             m[selb + k] += (m[ST + k] * eb + 32768) / 65536
-    ef := (y.shl(12) - pmix) * 2
-    wfi := WF + bitpos * 2
+    dotc := m[21]
+    ec := (y.shl(12) - squash(dotc)) * MIXLR
+    if ec > 16 or ec < -16
+        selc := m[15]
+        for k in 0..NIN
+            m[selc + k] += (m[ST + k] * ec + 32768) / 65536
+    dotd := m[22]
+    ed := (y.shl(12) - squash(dotd)) * MIXLR
+    if ed > 16 or ed < -16
+        seld := m[16]
+        for k in 0..NIN
+            m[seld + k] += (m[ST + k] * ed + 32768) / 65536
+    ef := (y.shl(12) - pmix) * FINLR
+    wfi := m[23]
     m[wfi] += (dota * ef + 32768) / 65536
     m[wfi + 1] += (dotb * ef + 32768) / 65536
+    m[wfi + 2] += (dotc * ef + 32768) / 65536
+    m[wfi + 3] += (dotd * ef + 32768) / 65536
     sp := m[STR + pmix] + 2048
     j0 := sp.shr(7)
     near := if sp.bit_and(127) < 64 then j0 else j0 + 1
     g := y.shl(16) + y.shl(7) - y - y
     j1 := c0 * 33 + near
     v1 := a1[j1].to_int()
-    a1[j1] = (v1 + (g - v1) / 128).to_u32()
+    a1[j1] = (v1 + (g - v1) / SSERATE).to_u32()
     j2 := (c0 + c4.bit_and(255).shl(8)) * 33 + near
     v2 := a2[j2].to_int()
-    a2[j2] = (v2 + (g - v2) / 128).to_u32()
+    a2[j2] = (v2 + (g - v2) / SSERATE).to_u32()
     e0 := m[O0 + c0]
     m[O0 + c0] = adapt(e0, y, LIMIT, m[DT + e0.bit_and(1023)])
     for i in 0..NORD
@@ -542,6 +586,26 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
     assert(c.len() < d.len())
     assert_eq(decompress(c, d.len(), 0), d)
     assert_eq(decompress(compress(d, 1), d.len(), 1), d)
+
+@test fn roundtrips_mixed_megabyte()
+    words := ["the", "of", "and", "clove", "mixer", "context", "model", "bit", "byte", "state"]
+    mut d := List[u8]()
+    mut x := 12345
+    while d.len() < 1048576
+        x = (x * 1103515245 + 12345).bit_and(2147483647)
+        if (x / 65536) % 5 == 0
+            for _ in 0..64
+                x = (x * 1103515245 + 12345).bit_and(2147483647)
+                d.push((x / 65536).bit_and(255).to_u8())
+        else
+            for ch in words[(x / 65536) % 10].to_bytes()
+                d.push(ch)
+            d.push((32).to_u8())
+    c := compress(d, 0)
+    assert(c.len() < d.len())
+    assert_eq(decompress(c, d.len(), 0), d)
+    e := compress(d, 1)
+    assert_eq(decompress(e, d.len(), 1), d)
 
 @test fn roundtrips_tiny()
     for n in 0..5
