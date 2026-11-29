@@ -21,6 +21,7 @@ use cm
 use crc
 use exe
 use fast
+use filt
 use lz
 use probe
 use search
@@ -130,7 +131,10 @@ fn raw_len(size int, bsize int, i int) int
 ## Compresses `data` block by block (a block that looks incompressible, probe.ail,
 ## or that does not shrink, is stored) and builds each block's search entry.
 ## The engine byte: the codec in the low 4 bits (0 stored, 1 cm, 2 lz, 3 fast) and the
-## executable filter in the next 2 (0 none, 1 x86-64, 2 ARM64; never on stored blocks).
+## filter in the next 2 (0 none, 1 x86-64, 2 ARM64, 3 described; never on stored blocks).
+## Filter 3: the payload starts with a descriptor byte, the filter id in its low 4 bits
+## (1 x86-64, 2 ARM64, 3 delta, filt.ail) and the delta stride in its high 4 bits. Bit 6
+## is reserved for the opt window.
 ## `engine` is 1 (max: cm), 2 (lz level 5), 3 (opt: lz level 9, coded as lz) or 4 (fast).
 ## `kinds[i]` is the executable filter for block i (the kind of the file at its first byte).
 ## The opt engine's search depths: CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP override the
@@ -139,6 +143,22 @@ fn opt_depths()(int, int)
     depth := (env.get("CLOVE_OPT_DEPTH") else "32").to_int() else 32
     skip := (env.get("CLOVE_OPT_SKIP") else "8").to_int() else 8
     (depth, skip)
+
+## One block through the engine; `kind` is its executable filter (cm models machine code).
+fn code(src List[u8], engine int, kind int, odepth int, oskip int) List[u8]
+    if engine == 1
+        return cm.compress(src, kind)
+    if engine == 4
+        return fast.compress(src, 8)
+    if engine == 3
+        return lz.compress_tuned(src, odepth, oskip)
+    lz.compress(src, 5)
+
+## The payload of a delta-filtered block: descriptor byte, then the coded residual.
+fn described(stride int, c List[u8]) List[u8]
+    mut out := [(3 + stride.shl(4)).to_u8()]
+    out.extend(c)
+    out
 
 fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     nb := nblocks(data.len(), bsize)
@@ -149,6 +169,7 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     mut parts := [List[u8]() for _ in 0..nb]
     mut crcs := [0 for _ in 0..nb]
     mut ents := [List[int]() for _ in 0..nb]
+    mut filts := [0 for _ in 0..nb]
     mut first := 0
     while first < nb
         last := (first + BATCH).min(nb)
@@ -160,24 +181,25 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
             kind := kinds[i]
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
-            if probe.incompressible(blk)
-                parts[i] = blk
-            else
+            # A delta stride is kept only when the block codes smaller with it; sampled
+            # data can look incompressible to the probe and still shrink after delta.
+            stride := if kind == 0 then filt.choose(blk, engine == 1) else 0
+            parts[i] = blk
+            if not probe.incompressible(blk)
                 src := if kind == 0 then blk else exe.filter(blk, kind, true)
-                mut c := src
-                if engine == 1
-                    c = cm.compress(src, kind)
-                elif engine == 4
-                    c = fast.compress(src, 8)
-                elif engine == 3
-                    c = lz.compress_tuned(src, odepth, oskip)
-                else
-                    c = lz.compress(src, 5)
-                parts[i] = if c.len() < blk.len() then c else blk
+                c := code(src, engine, kind, odepth, oskip)
+                if c.len() < blk.len()
+                    parts[i] = c
+                    filts[i] = kind
+            if stride > 0
+                c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
+                if c2.len() + 1 < parts[i].len()
+                    parts[i] = described(stride, c2)
+                    filts[i] = 3
         first = last
     clens := [q.len() for q in parts]
     engines := [
-        if clens[i] == raw_len(data.len(), bsize, i) then 0 else codec_of(engine) + kinds[i].shl(4)
+        if clens[i] == raw_len(data.len(), bsize, i) then 0 else codec_of(engine) + filts[i].shl(4)
         for i in 0..nb
     ]
     mut index := List[int]()
@@ -210,7 +232,7 @@ fn decode(
     par for i in first..last
         part := data[offs[i] - base..offs[i] - base + clens[i]]
         comp := part.to_list()
-        kind := engines[i].shr(4)
+        kind := engines[i].shr(4).bit_and(3)
         codec := engines[i].bit_and(15)
         raw := if codec == 0 then comp else unpack(comp, rawlens[i], codec, kind)
         if raw.len() == rawlens[i] and crc.crc32(raw) == crcs[i]
@@ -219,18 +241,33 @@ fn decode(
                 out[i - first] = bytes.from_list(raw)
     Decoded(blocks: out, ok: ok)
 
-## The raw bytes of a coded block (codec 1 to 3). A stored block (codec 0) never comes
-## here: returning the parameter would copy it, and at the AIL pin a copy of a list made
-## by `bytes.to_list()` takes 8 bytes per element.
-fn unpack(comp List[u8], n int, codec int, kind int) List[u8]
+## The raw bytes of a coded block (codec 1 to 3) with filter field `fl`. A stored block
+## (codec 0) never comes here: returning the parameter would copy it, and at the AIL pin
+## a copy of a list made by `bytes.to_list()` takes 8 bytes per element.
+fn unpack(whole List[u8], n int, codec int, fl int) List[u8]
+    # Filter 3: the descriptor byte names the filter (low 4 bits) and the delta stride.
+    described := fl == 3 and whole.len() > 0
+    desc := if described then whole[0].to_int() else fl
+    kind := desc.bit_and(15)
+    stride := desc.shr(4)
+    exek := if kind == 1 or kind == 2 then kind else 0
     mut dec := List[u8]()
-    if codec == 1
-        dec = cm.decompress(comp, n, kind)
-    elif codec == 2
-        dec = lz.decompress(comp, n)
+    if described
+        dec = codec_body(whole[1..whole.len()], n, codec, exek)
     else
-        dec = fast.decompress(comp, n)
-    if kind == 0 then dec else exe.filter(dec, kind, false)
+        dec = codec_body(whole, n, codec, exek)
+    if exek > 0
+        return exe.filter(dec, exek, false)
+    if kind == 3 and stride > 0
+        return filt.delta(dec, stride, false)
+    dec
+
+fn codec_body(comp List[u8], n int, codec int, exek int) List[u8]
+    if codec == 1
+        return cm.decompress(comp, n, exek)
+    if codec == 2
+        return lz.decompress(comp, n)
+    fast.decompress(comp, n)
 
 ## What `decode` gives back: the decoded bytes of each block (empty unless kept), and 1
 ## for each block that passed its checks.
@@ -451,7 +488,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
         raw := raw_len(total, bsize, k)
         codec := eng.bit_and(15)
         if codec > 3
-            or eng.shr(4) > 2
+            or eng.shr(4) > 3
             or (codec == 0 and eng != 0)
             or clen < 1
             or clen > raw
@@ -2064,3 +2101,25 @@ fn same_file(a str, b str) bool ! fs.IoError
         assert_eq(a.engines[0].shr(4), 1)
         cmd_extract(arc, "{root}/out{engine}")?
         assert(same_file("{root}/prog", "{root}/out{engine}/{root}/prog")?)
+
+## A stride-3 random walk (pixels): every engine keeps the delta filter when it codes
+## smaller, and the archive extracts the same bytes.
+@needs(fs) @test fn sampled_data_round_trips_through_the_delta_filter()
+    root := "{TEST_DIR}/delta"
+    fs.make_dir(root)?
+    mut px := List[u8]()
+    mut v := [10, 90, 200]
+    mut x := 7
+    for i in 0..60000
+        x = (x * 1103515245 + 12345).bit_and(2147483647)
+        c := i % 3
+        v[c] = v[c] + x.shr(16).bit_and(7) - 3
+        px.push(v[c].bit_and(255).to_u8())
+    fs.write_bytes("{root}/img", bytes.from_list(px))?
+    for engine in [4, 3, 2, 1]
+        arc := "{root}/d{engine}.clove"
+        cmd_add(arc, ["{root}/img"], 16384, engine, [])?
+        a := parse_archive(fs.read_bytes(arc)?, arc)?
+        assert_eq(a.engines[0].shr(4), 3)
+        cmd_extract(arc, "{root}/out{engine}")?
+        assert(same_file("{root}/img", "{root}/out{engine}/{root}/img")?)
