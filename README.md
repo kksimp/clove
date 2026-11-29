@@ -36,12 +36,18 @@ still overrides the block. On the 15-file Linux bench corpus (`tools/corpus-linu
 | -4 | lz, 1 MB (`-m lz`) | 58,008,492 | 23.8 | 7.5 |
 | -5 | opt, 1 MB, 8 | 54,235,106 | 71.9 | 21.0 |
 | -6 | opt, 4 MB, 16 | 52,338,536 | 91.0 | 31.6 |
-| -7 | opt, 4 MB, 32 (`-m opt`) | 52,224,267 | 95.3 | 32.8 |
+| -7 | opt, 16 MB, 32 | 50,852,395 * | 133.5 * | 134.2 * |
 | -8 | max, 4 MB (`-m max`) | 46,725,388 | 312.0 | 105.4 |
 | -9 | max, 16 MB | 46,257,839 | 305.2 | 307.7 |
 
--9 costs about the same CPU as -8 but uses fewer cores on inputs under 64 MB (one 16 MB
-block per core), so its wall time is about three times longer here.
+`-m opt` is opt in 4 MB blocks at depth 32 (52,224,267 bytes, 95.3 CPU s, 32.8 s at 4e5070f).
+-7 and -9 cost little more CPU than the level below them, but on inputs under 64 MB they use
+fewer cores (one 16 MB block per core), so their wall time is about three times longer here.
+On one 84 MB input (dict, xml, pkgdb, table and logs joined) -7 is 2.9% smaller than `-m opt`
+(11,933,705 against 12,293,099 bytes) at 33 s against 15 s wall and less peak memory (1.7
+against 1.9 GB), where 7z -mx9 is 11,723,191 bytes in 31 s. (* -7 and the 84 MB figures
+are from main 221e33b, where `-m opt` is 51,557,671 bytes, 129.0 CPU s, 44.1 s; the other
+rows are from 4e5070f, before the faster finders and the data filters.)
 
 ## Archive format (`CLV6`)
 
