@@ -118,22 +118,65 @@ fn near(f int) int
     l := f.bit_and(511)
     if (l == MINLEN and f.shr(9) >= FAR4) or (l == MINLEN + 1 and f.shr(9) >= FAR5) then 0 else f
 
+## The same search with a head table of fewer than HBITS bits (mask `hm`), for a small
+## block: a head bucket then chains the positions of several hashes, and the walk skips
+## those whose hash differs without counting them, so it meets the same candidates in the
+## same order as `find` with the full table.
+fn find_small(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int, hm int) int
+    if pos + MINLEN > n
+        return 0
+    limit := MAXLEN.min(n - pos)
+    lo := (pos - WINDOW).max(0)
+    wp := w[pos]
+    h := hash4(wp.to_int())
+    mut best := MINLEN - 1
+    mut bd := 0
+    mut wb := wp
+    mut c := head[h.bit_and(hm)].to_int() - 1
+    mut left := depth
+    while left > 0
+        if c < lo
+            break
+        if hash4(w[c].to_int()) == h
+            if w[c + best - 3] == wb and w[c] == wp
+                l := match_len(w, c, pos, limit)
+                if l > best
+                    best = l
+                    bd = pos - c
+                    if l >= limit
+                        break
+                    wb = w[pos + best - 3]
+            left -= 1
+        c = prev[c].to_int() - 1
+    if best < MINLEN then 0 else best + bd.shl(9)
+
+## The head table's bits for a block of n bytes: HBITS, or for a small block the fewest
+## that leave it at least twice n entries (filling 2^HBITS entries would cost far more
+## than parsing the block).
+fn head_bits(n int) int
+    HBITS.min(bitlen(n) + 1)
+
 ## The parse of a block: `toks[i]` is a literal byte, or 256 + (length - MINLEN) with the
-## match distance in `dists[i]` (0 beside a literal).
+## match distance in `dists[i]` (0 beside a literal); `n` is the block length.
 struct Toks
     toks List[int]
     dists List[int]
+    n int
 
 ## Parses `d` into literals and matches. `depth` is the hash chain length (8 for the fast mode).
 fn parse(d List[u8], depth int) Toks
     n := d.len()
     w := words(d)
-    mut head := [(0).to_u32() for _ in 0..(1).shl(HBITS)]
+    hm := (1).shl(head_bits(n)) - 1
+    mut head := [(0).to_u32() for _ in 0..hm + 1]
     mut prev := [(0).to_u32() for _ in 0..n]
     mut toks := List[int]()
     mut dists := List[int]()
-    parse_into(d, w, mut head, mut prev, mut toks, mut dists, depth)
-    Toks(toks: toks, dists: dists)
+    if hm == HMASK
+        parse_into(d, w, mut head, mut prev, mut toks, mut dists, depth)
+    else
+        parse_into_small(d, w, mut head, mut prev, mut toks, mut dists, depth, hm)
+    Toks(toks: toks, dists: dists, n: n)
 
 ## The parse loop over list parameters (their lengths and data stay in registers);
 ## the tokens are pushed in order.
@@ -213,6 +256,89 @@ fn parse_into(
         end := (pos + ml).min(last + 1)
         for p in pos + 1..end
             h := hash4(w[p].to_int())
+            prev[p] = head[h]
+            head[h] = (p + 1).to_u32()
+        pos += ml
+
+## parse_into for a small block: the same loop with the hash masked by `hm` to a smaller
+## head table and find_small for find (kept apart so the 1 MB block loop pays nothing).
+fn parse_into_small(
+    d List[u8],
+    w List[u32],
+    mut head List[u32],
+    mut prev List[u32],
+    mut toks List[int],
+    mut dists List[int],
+    depth int,
+    hm int,
+)
+    n := d.len()
+    last := n - MINLEN
+    mut misses := 0
+    mut pos := 0
+    # the repeat distances, updated as the coder does (fast.ail)
+    mut r0 := REP_INIT0
+    mut r1 := REP_INIT1
+    mut r2 := REP_INIT2
+    while pos < n
+        fr := find_small(w, head, prev, pos, n, depth, hm)
+        mut f := near(fr)
+        mut l := f.bit_and(511)
+        # a match scores its length less the rough byte cost of a new distance (dist_cost);
+        # a repeat match costs no distance bits
+        mut sc := l - dist_cost(f)
+        # a repeat match of MINLEN or more is in the hash chain, so find saw a match too
+        rp := if fr == 0 then 0 else best_rep(w, pos, n, r0, r1, r2)
+        if rp != 0 and rp.bit_and(511) >= sc
+            f = rp
+            l = rp.bit_and(511)
+            sc = l
+        if pos <= last
+            h := hash4(w[pos].to_int()).bit_and(hm)
+            prev[pos] = head[h]
+            head[h] = (pos + 1).to_u32()
+        if l == 0
+            # incompressible stretches: after each 2^SKIP positions with no match, step one further
+            step := 1 + misses.shr(SKIP)
+            misses += 1
+            stop := (pos + step).min(n)
+            while pos < stop
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
+            continue
+        misses = 0
+        # lazy: a better match one byte later wins
+        mut ml := l
+        mut md := f.shr(9)
+        if pos + 1 < n and l < 32
+            fr2 := find_small(w, head, prev, pos + 1, n, depth, hm)
+            mut f2 := near(fr2)
+            mut sc2 := f2.bit_and(511) - dist_cost(f2)
+            rp2 := if fr2 == 0 then 0 else best_rep(w, pos + 1, n, r0, r1, r2)
+            if rp2 != 0 and rp2.bit_and(511) >= sc2
+                f2 = rp2
+                sc2 = rp2.bit_and(511)
+            if f2 != 0 and sc2 > sc + 1
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
+                if pos <= last
+                    h := hash4(w[pos].to_int()).bit_and(hm)
+                    prev[pos] = head[h]
+                    head[h] = (pos + 1).to_u32()
+                ml = f2.bit_and(511)
+                md = f2.shr(9)
+        toks.push(256 + ml - MINLEN)
+        dists.push(md)
+        if md != r0
+            if md != r1
+                r2 = r1
+            r1 = r0
+            r0 = md
+        end := (pos + ml).min(last + 1)
+        for p in pos + 1..end
+            h := hash4(w[p].to_int()).bit_and(hm)
             prev[p] = head[h]
             head[h] = (p + 1).to_u32()
         pos += ml

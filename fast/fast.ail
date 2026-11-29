@@ -116,17 +116,38 @@ fn norm(freq List[int], l int) List[int]
             diff += take
     cnt
 
-## Which symbol owns each of the 2^l table positions (FSE spread).
-fn spread(cnt List[int], l int) List[int]
+## The FSE spread: walking the 2^l table positions from 0 in steps of `step`
+## (spread_step), the i-th position visited belongs to symbol syms(cnt)[i]. So position u
+## belongs to syms(cnt)[u * spread_inv(l) mod 2^l], and a table builds in position order
+## by pushes, with no filled list to scatter into.
+fn spread_step(l int) int
     t := (1).shl(l)
-    step := t.shr(1) + t.shr(3) + 3
-    mut tsym := [0 for _ in 0..t]
-    mut pos := 0
-    for s in 0..cnt.len()
-        for _ in 0..cnt[s]
-            tsym[pos] = s
-            pos = (pos + step).bit_and(t - 1)
-    tsym
+    t.shr(1) + t.shr(3) + 3
+
+## The inverse of spread_step(l) mod 2^l (the step is odd); Newton's iteration doubles
+## the correct low bits each round, from 3.
+fn spread_inv(l int) int
+    m := (1).shl(l) - 1
+    st := spread_step(l)
+    mut x := st
+    mut r := 0
+    while r < 4
+        x = (x * (2 - st * x)).bit_and(m)
+        r += 1
+    x
+
+## Each symbol cnt[s] times, in symbol order. `while` loops: a nested counted `for`
+## over a list makes the compiler scan the list per call (native.bce.12).
+fn syms(cnt List[int]) List[int]
+    mut out := List[int]()
+    mut s := 0
+    while s < cnt.len()
+        mut c := cnt[s]
+        while c > 0
+            out.push(s)
+            c -= 1
+        s += 1
+    out
 
 ## Compresses `d` into a self-contained block. `depth` is the hash chain length
 ## (8 for the fast mode).
@@ -145,10 +166,11 @@ pub fn compress(d List[u8], depth int) List[u8]
 
 @test fn code_tables_match_the_codes()
     lt := len_table()
+    assert_eq(lt.len(), MAXLEN - MINLEN + 1)
     for v in 0..MAXLEN - MINLEN + 1
         c := len_code(v)
         assert_eq(lt[v], 257 + c + len_extra(c).shl(9) + (v - len_base(c)).shl(13))
-    dt := enc_dist_table()
+    dt := enc_dist_table(WINDOW)
     mut d := 1
     while d <= WINDOW
         c := dist_code(d)
@@ -156,6 +178,25 @@ pub fn compress(d List[u8], depth int) List[u8]
         assert_eq(e, c + dist_extra(c).shl(6) + dist_base(c).shl(11))
         d += if d < 70000 then 1 else 97
     assert_eq(dt[1025 + (WINDOW - 1).shr(8)].bit_and(63), dist_code(WINDOW))
+    # a block's table reaches its largest distance, and agrees with the whole one
+    for maxd in [1, 2, 299, 1024, 1025, 1280, 1281, 70000]
+        small := enc_dist_table(maxd)
+        assert_eq(small.len(), if maxd <= 1024 then maxd + 1 else 1026 + (maxd - 1).shr(8))
+        for i in 0..small.len()
+            assert_eq(small[i], dt[i])
+
+@test fn spread_visits_every_position_once()
+    for l in [LD, LL]
+        t := (1).shl(l)
+        assert_eq((spread_step(l) * spread_inv(l)).bit_and(t - 1), 1)
+        mut seen := [false for _ in 0..t]
+        mut pos := 0
+        for i in 0..t
+            assert_eq((pos * spread_inv(l)).bit_and(t - 1), i)
+            seen[pos] = true
+            pos = (pos + spread_step(l)).bit_and(t - 1)
+        for b in seen
+            assert(b)
 
 @test fn counts_are_normalised()
     for l in [LD, LL]
