@@ -890,48 +890,116 @@ fn Dec.bit(mut self, i int) int
     b
 
 fn Dec.direct(mut self, nbits int) int
+    mut rng := self.rng
+    mut code := self.code
     mut v := 0
     for _ in 0..nbits
-        self.rng = self.rng.shr(1)
+        rng = rng.shr(1)
         mut b := 0
-        if self.code >= self.rng
-            self.code -= self.rng
+        if code >= rng
+            code -= rng
             b = 1
         v = v.shl(1).bit_or(b)
-        self.norm()
+        if rng < TOP
+            rng = rng.shl(8)
+            q := self.pos
+            code = code.shl(8).bit_or(if q < self.src.len() then self.src[q].to_int() else 0)
+            self.pos = q + 1
+    self.rng = rng
+    self.code = code
     v
 
+## The bit decode of `Dec.bit` with the coder state held in locals for the loop.
 fn Dec.tree(mut self, base int, nbits int) int
+    mut rng := self.rng
+    mut code := self.code
     mut m := 1
     for _ in 0..nbits
-        m = m * 2 + self.bit(base + m)
+        i := base + m
+        pr := self.p[i]
+        bound := rng.shr(11) * pr
+        if code < bound
+            rng = bound
+            self.p[i] = pr + (2048 - pr).shr(5)
+            m = m.shl(1)
+        else
+            code -= bound
+            rng -= bound
+            self.p[i] = pr - pr.shr(5)
+            m = m.shl(1) + 1
+        if rng < TOP
+            rng = rng.shl(8)
+            q := self.pos
+            code = code.shl(8).bit_or(if q < self.src.len() then self.src[q].to_int() else 0)
+            self.pos = q + 1
+    self.rng = rng
+    self.code = code
     m - (1).shl(nbits)
 
 fn Dec.rtree(mut self, base int, nbits int) int
+    mut rng := self.rng
+    mut code := self.code
     mut m := 1
     mut v := 0
-    for i in 0..nbits
-        b := self.bit(base + m)
-        m = m * 2 + b
-        v = v.bit_or(b.shl(i))
+    for k in 0..nbits
+        i := base + m
+        pr := self.p[i]
+        bound := rng.shr(11) * pr
+        if code < bound
+            rng = bound
+            self.p[i] = pr + (2048 - pr).shr(5)
+            m = m.shl(1)
+        else
+            code -= bound
+            rng -= bound
+            self.p[i] = pr - pr.shr(5)
+            m = m.shl(1) + 1
+            v = v.bit_or((1).shl(k))
+        if rng < TOP
+            rng = rng.shl(8)
+            q := self.pos
+            code = code.shl(8).bit_or(if q < self.src.len() then self.src[q].to_int() else 0)
+            self.pos = q + 1
+    self.rng = rng
+    self.code = code
     v
 
 fn Dec.lit(mut self, prevb int, mb int, matched bool) int
     base := LIT + prevb.shr(4) * 768
     mut m := 1
-    mut mt := matched
     mut i := 7
-    while i >= 0
-        mut b := 0
-        if mt
+    if matched
+        # matched bits until the first that differs from the match byte
+        while i >= 0
             mbit := mb.shr(i).bit_and(1)
-            b = self.bit(base + 256 + mbit * 256 + m)
+            b := self.bit(base + 256 + mbit.shl(8) + m)
+            m = m.shl(1) + b
+            i -= 1
             if mbit != b
-                mt = false
+                break
+    mut rng := self.rng
+    mut code := self.code
+    while i >= 0
+        j := base + m
+        pr := self.p[j]
+        bound := rng.shr(11) * pr
+        if code < bound
+            rng = bound
+            self.p[j] = pr + (2048 - pr).shr(5)
+            m = m.shl(1)
         else
-            b = self.bit(base + m)
-        m = m * 2 + b
+            code -= bound
+            rng -= bound
+            self.p[j] = pr - pr.shr(5)
+            m = m.shl(1) + 1
+        if rng < TOP
+            rng = rng.shl(8)
+            q := self.pos
+            code = code.shl(8).bit_or(if q < self.src.len() then self.src[q].to_int() else 0)
+            self.pos = q + 1
         i -= 1
+    self.rng = rng
+    self.code = code
     m - 256
 
 fn Dec.mlen(mut self, base int, ps int) int
@@ -954,6 +1022,15 @@ fn Dec.dist(mut self, l int) int
         return base + hi.shl(4) + lo
     base + self.rtree(SPEC + s * 16, n)
 
+## `n` zero bytes. A filling comprehension costs 10 instructions a byte; doubling with
+## `extend` copies a word at a time.
+fn zeros(n int) List[u8]
+    mut z := [(0).to_u8() for _ in 0..n.min(256)]
+    while z.len() < n
+        k := (n - z.len()).min(z.len())
+        z.extend(z[0..k])
+    z
+
 ## Decodes `n` bytes from a block made by `compress`. A damaged block gives
 ## an empty list (the caller checks the length and the CRC).
 pub fn decompress(src List[u8], n int) List[u8]
@@ -966,7 +1043,7 @@ pub fn decompress(src List[u8], n int) List[u8]
         .bit_or(src[3].to_int().shl(8))
         .bit_or(src[4].to_int())
     mut dc := Dec(src: src, pos: 5, code: code, rng: 4294967295, p: [1024 for _ in 0..PROBS])
-    mut out := [(0).to_u8() for _ in 0..n]
+    mut out := zeros(n)
     mut pos := 0
     mut state := 0
     mut reps := [0, 0, 0, 0]
