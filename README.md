@@ -18,27 +18,46 @@ same bytes. It is the larger program for comparing AIL with C and with 7-Zip.
 bench.sh corpus.txt                               # native build vs gzip/xz/zstd/7z
 ```
 
-## Archive format (`CLV5`)
+## Archive format (`CLV6`)
 
-All integers are little-endian. The whole index is at the front, so one read finds
-any block of any file. The entries' bytes follow each other in index order as one
-stream (solid, as 7-Zip: directories first, then files sorted by extension and name,
-so files alike share blocks and a small file starts with a warm model); the stream
-is cut into independent blocks.
+Fixed-width integers are little-endian; `varint` is unsigned LEB128 (at most 8 bytes).
+The whole index is at the front, so one read finds any block of any file. The entries'
+bytes follow each other in index order as one stream (solid, as 7-Zip: directories first,
+then files sorted by extension and name, so files alike share blocks and a small file
+starts with a warm model); the stream is cut into independent blocks.
 
 ```
-"CLV5" | u32 entry count | u32 block count | u32 block size | u64 stream length
-per entry: u16 name length | name (UTF-8, relative, no "..") | u8 kind (0 file, 1 directory, 2 link) | u64 size
-           | u32 mode | u64 modified ms | u32 newlines before the entry in its first block | u32 newlines in it
-per block: u64 offset into the data | u32 packed length | u32 CRC32 of the raw block | u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits executable filter (0 none, 1 x86-64, 2 ARM64)
-data: the packed blocks, in order
+head:  "CLV6" | varint entry count | varint block count | varint block size | varint stream length
+       | varint index length | varint packed index length | u8 index codec (0 stored, 2 lz, 3 fast)
+       | u32 CRC32 of the index
+index: packed with the codec; unpacked, one column after another:
+       per entry: varint bytes shared with the previous entry's name
+       per entry: varint length of the rest of the name
+       the rest of every name, joined (names are UTF-8, relative, no "..", at most 64 KB)
+       per entry: u8 kind (0 file, 1 directory, 2 link)
+       per entry: varint size;  per entry: varint mode
+       per entry: varint modified ms minus the previous entry's (zigzag: 2d, or -2d-1 when negative)
+       per entry: varint newlines before the entry in its first block;  per entry: varint newlines in it
+       per block: varint packed length;  per block: u32 CRC32 of the raw block
+       per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits executable filter (0 none, 1 x86-64, 2 ARM64)
+data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it
 ```
+
+Columns put alike values together, so the index packs well: 20,000 tiny JSON files make an index
+of 0.97 MB in CLV5 and 22 KB in CLV6. The index is packed with the fast engine, or with lz when
+that is at least a third smaller (fast decodes about four times faster, and `l`, `read` and `grep`
+all decode the index); stored when neither shrinks it. A packed index may expand at most 256 times,
+which bounds what a damaged length can make a reader allocate; every field is range-checked and the
+CRC covers the whole index, so a damaged archive gives `clove.format`, never a trap.
 
 Blocks (default 1 MB for fast, 4 MB for max) are independent, so `a`, `x`, `t` and `read` work one block per
 core with `par for`, reading only the bytes they need, and `read FILE --range A:B` decodes only the blocks it needs.
 A block of bytes that look incompressible (random, already compressed) is stored without going
-through an engine (`probe/probe.ail`). Links are not stored yet; `mode` is written as 0 and
-the modified time is not restored yet (both wait on AIL's `std.fs` attribute calls).
+through an engine (`probe/probe.ail`). A symbolic link is stored as
+kind 2 with its target as its bytes. `x` writes every file first, then makes the links (so no
+file is ever written through one; a link that cannot be made is reported and skipped), then
+restores modes (the rwx bits only; set-id and sticky bits are dropped, as tar does for a user
+who is not root) and modified times, directories last.
 
 ## Trigram trailer (`CLX2`, `search/search.ail`)
 
@@ -46,12 +65,15 @@ Optional, after the last block; readers that do not know it ignore it, and `grep
 to scanning every block when it is missing.
 
 ```
-per block: u32 newline count | u8 text flag (no NUL byte) | u8 k (0, or 8..15) | 2^k bits Bloom filter
+per block: u32 newline count | u8 text flag (no NUL byte) | u8 k (0, or 6..15) | 2^k bits Bloom filter
 then:      u32 trailer length (this word and the magic included) | "CLX2"
 ```
 
 A binary block (one holding a NUL byte) has k 0 and no filter bytes: its trigrams would fill any
-filter, so it would cost 4 KB and rule nothing out. `grep -a` scans such blocks.
+filter, so it would cost 4 KB and rule nothing out. `grep -a` scans such blocks. An archive whose
+stream is at most 256 KB has k 0 on every block: `grep` decodes each block at most once and
+decoding so little takes about a millisecond, so the filter would only cost bytes (a 10 KB text
+file's archive is about 1 KB smaller).
 
 A trigram is folded to ASCII lower case, hashed to 15 bits, and set in the block's filter, which is
 folded in half while under 30% full. A block's filter also holds the trigrams that start in its

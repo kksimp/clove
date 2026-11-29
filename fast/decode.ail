@@ -66,56 +66,71 @@ fn dist_table(mut cnt List[int]) List[int]
         tab[u] = e.bit_and(65535) + dist_extra(dc).shl(16) + dist_base(dc).shl(24)
     tab
 
+## k bits at bit position bp of src, zero past the end (the header only).
+fn bits_at(src List[u8], bp int, k int) int
+    mut v := 0
+    for i in 0..k
+        q := bp + i
+        b := if q / 8 < src.len() then src[q / 8].to_int().shr(q % 8).bit_and(1) else 0
+        v = v.bit_or(b.shl(i))
+    v
+
+## One alphabet's counts as `put_counts` wrote them (empty when the zero runs overrun).
+fn read_counts(src List[u8], mut bp int, n int) List[int]
+    mut cnt := [0 for _ in 0..n]
+    used := bits_at(src, bp, 1)
+    bp += 1
+    if used == 0
+        return cnt
+    mut i := 0
+    while i < n
+        bl := bits_at(src, bp, 4)
+        bp += 4
+        if bl == 0
+            i += 1 + bits_at(src, bp, 4)
+            bp += 4
+        else
+            cnt[i] = if bl == 1 then 1 else (1).shl(bl - 1) + bits_at(src, bp, bl - 1)
+            bp += if bl == 1 then 0 else bl - 1
+            i += 1
+    if i > n
+        return []
+    cnt
+
 ## Decodes `n` bytes of a block made by `compress`; a damaged block, or one from another
 ## format version, gives an empty list (the caller checks the length and the CRC).
 pub fn decompress(src List[u8], n int) List[u8]
     end := src.len()
     if end < 2 or src[0].to_int() != VERSION
         return []
-    mut lcnt := [0 for _ in 0..NLIT]
-    mut dcnt := [0 for _ in 0..NDIST]
-    # the counts: a bit accumulator over the header, zero past the end
-    mut hp := 1
-    mut hacc := 0
-    mut hn := 0
     mut bp := 8
+    mut lcnt := read_counts(src, mut bp, NLIT)
+    mut dcnt := read_counts(src, mut bp, NDIST)
+    if bp > src.len() * 8 or lcnt.len() != NLIT or dcnt.len() != NDIST
+        return []
     mut lsum := 0
     mut dsum := 0
-    for i in 0..NLIT + NDIST
-        while hn < 24
-            if hp < end
-                hacc = hacc.bit_or(src[hp].to_int().shl(hn))
-            hp += 1
-            hn += 8
-        bl := hacc.bit_and(15)
-        mut c := 0
-        mut used := 4
-        if bl > 0
-            c = (1).shl(bl - 1) + hacc.shr(4).bit_and((1).shl(bl - 1) - 1)
-            used += bl - 1
-        hacc = hacc.shr(used)
-        hn -= used
-        bp += used
-        if i < NLIT
-            lcnt[i] = c
-            lsum += c
-        else
-            dcnt[i - NLIT] = c
-            dsum += c
-    if bp > end * 8
-        return []
+    for c in lcnt
+        lsum += c
+    for c in dcnt
+        dsum += c
     if (lsum != TL and lsum != 0) or (dsum != TD and dsum != 0)
         return []
     if lsum == 0 and n > 0
         return []
-    h := (bp + 7) / 8
-    if h + 4 > end
-        return []
-    mlen := src[h].to_int()
-        + src[h + 1].to_int().shl(8)
-        + src[h + 2].to_int().shl(16)
-        + src[h + 3].to_int().shl(24)
-    mstart := h + 4
+    mut hp := (bp + 7) / 8
+    mut mlen := 0
+    mut sh := 0
+    while true
+        if hp >= src.len() or sh > 28
+            return []
+        c := src[hp].to_int()
+        hp += 1
+        mlen += c.bit_and(127).shl(sh)
+        sh += 7
+        if c < 128
+            break
+    mstart := hp
     mend := mstart + mlen
     if mend > end
         return []
