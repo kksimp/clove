@@ -47,15 +47,19 @@ index: packed with the codec; unpacked, one column after another:
        (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved
 data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it;
        a block with filter 3 starts with a descriptor byte: low 4 bits the filter (1 x86-64,
-       2 ARM64, 3 delta), high 4 bits the delta stride
+       2 ARM64, 3 delta, 4 x86-64 calls and RIP-relative operands, 5 ARM64 bl and ADRP),
+       high 4 bits the delta stride
 ```
 
 Filters run before the codec and are undone after it. The executable filters turn relative call
-targets into absolute ones; the filter is chosen from the block's content (calls whose target
+targets (and x86-64 RIP-relative operands of mov, lea and cmp, and ARM64 ADRP pages) into absolute
+ones; new archives write them as descriptor ids 4 and 5; the filter is chosen from the block's content (calls whose target
 repeats), so data sections inside programs stay unfiltered and code inside tars is filtered (max
 keeps the file header's filter where there is one). The delta filter stores each byte as its
 difference from the byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or
-8) comes from the order-0 entropy of a sample, and the block keeps it only when it codes smaller.
+8) comes from the order-0 entropy of a sample; the fast and lz engines take it when a quick trial
+on the sample (fast, or lz level 1) codes at least 2% smaller with it, and max codes the block both
+ways.
 
 Columns put alike values together, so the index packs well: 20,000 tiny JSON files make an index
 of 0.97 MB in CLV5 and 22 KB in CLV6. The index is packed with the fast engine, or with lz when
@@ -142,13 +146,11 @@ It is the default engine (`-m fast`); `-m lz` is the range-coded LZ with a greed
   adaptive table per order; a direct order-0 model; and a match model that follows the
   longest recent repeat of the last 5 bytes and predicts its next bit. Nibble buckets of
   16 slots with a check word, so a hash collision clears a bucket instead of mixing contexts.
-- Mixer: four logistic mixers over 19 inputs (each history's logit and linear lean, the
-  order-0 and match predictions, a bias), weight sets chosen by the partial byte, by the
-  previous byte with the match state, by the byte before that, and by the current word (in
-  machine code the column in a 4-byte word with the byte 4 back); a second layer of four
-  weights, its set chosen by the match state and the bit position, joins them; online
-  gradient learning.
+- Mixer: two logistic mixers over 19 inputs (each history's logit and linear lean, the
+  order-0 and match predictions, a bias), weight sets chosen by the partial byte and by the
+  previous byte with the match state; a final two-weight mixer per bit position joins them;
+  online gradient learning.
 - SSE: two stages by order-0 and order-1 context.
 - Coder: carry-less 32-bit binary arithmetic coder, 12-bit probabilities.
-- Not yet: a shared learned prior across blocks, per-file
+- Not yet: a shared learned prior across blocks, a second mixer layer by context, per-file
   type detection.

@@ -140,7 +140,9 @@ fn raw_len(size int, bsize int, i int) int
 ## The engine byte: the codec in the low 4 bits (0 stored, 1 cm, 2 lz, 3 fast) and the
 ## filter in the next 2 (0 none, 1 x86-64, 2 ARM64, 3 described; never on stored blocks).
 ## Filter 3: the payload starts with a descriptor byte, the filter id in its low 4 bits
-## (1 x86-64, 2 ARM64, 3 delta, filt.ail) and the delta stride in its high 4 bits. Bit 6
+## (1 x86-64, 2 ARM64, 3 delta, filt.ail, 4 x86-64 calls and RIP-relative operands,
+## 5 ARM64 bl and ADRP) and the delta stride in its high 4 bits. New archives write
+## filters 1 and 2 only through the descriptor (ids 4 and 5); the plain fields still decode. Bit 6
 ## is reserved for the opt window.
 ## `engine` is 1 (max: cm), 2 (lz level 5), 3 (opt: lz level 9, coded as lz) or 4 (fast).
 ## `kinds[i]` is the executable filter of the file at block i's first byte, a hint beside
@@ -180,9 +182,9 @@ fn delta_wins(blk List[u8], stride int, engine int) bool
     b := if engine == 4 then fast.compress(f, 8).len() else lz.compress(f, 1).len()
     b * 100 < a * TRIAL_PCT
 
-## The payload of a delta-filtered block: descriptor byte, then the coded residual.
-fn described(stride int, c List[u8]) List[u8]
-    mut out := [(3 + stride.shl(4)).to_u8()]
+## The payload of a block with filter 3: descriptor byte `desc`, then the coded bytes.
+fn described(desc int, c List[u8]) List[u8]
+    mut out := [desc.to_u8()]
     out.extend(c)
     out
 
@@ -226,19 +228,24 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
             if stride > 0 and engine != 1
                 c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
                 if c2.len() + 1 < blk.len()
-                    parts[i] = described(stride, c2)
+                    parts[i] = described(3 + stride.shl(4), c2)
                     filts[i] = 3
             else
                 if not probe.incompressible(blk)
-                    src := if kind == 0 then blk else exe.filter(blk, kind, true)
+                    # Machine code takes the wide filters in a descriptor byte: x86 calls and
+                    # RIP-relative operands (exe opt 2.3%, max 3.0%, lib opt 1.1% smaller),
+                    # ARM64 bl and ADRP (unbenched: no ARM64 code in the bench corpus).
+                    wide := kind == 1 or kind == 2
+                    fk := if kind == 1 then 4 else if kind == 2 then 5 else kind
+                    src := if kind == 0 then blk else exe.filter(blk, fk, true)
                     c := code(src, engine, kind, odepth, oskip)
-                    if c.len() < blk.len()
-                        parts[i] = c
-                        filts[i] = kind
+                    if c.len() + (if wide then 1 else 0) < blk.len()
+                        parts[i] = if wide then described(fk, c) else c
+                        filts[i] = if wide then 3 else kind
                 if stride > 0
                     c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
                     if c2.len() + 1 < parts[i].len()
-                        parts[i] = described(stride, c2)
+                        parts[i] = described(3 + stride.shl(4), c2)
                         filts[i] = 3
         first = last
     clens := [q.len() for q in parts]
@@ -294,7 +301,7 @@ fn unpack(whole List[u8], n int, codec int, fl int) List[u8]
     desc := if described then whole[0].to_int() else fl
     kind := desc.bit_and(15)
     stride := desc.shr(4)
-    exek := if kind == 1 or kind == 2 then kind else 0
+    exek := if kind == 1 or kind == 2 or kind == 4 or kind == 5 then kind else 0
     mut dec := List[u8]()
     if described
         dec = codec_body(whole[1..whole.len()], n, codec, exek)
@@ -308,7 +315,7 @@ fn unpack(whole List[u8], n int, codec int, fl int) List[u8]
 
 fn codec_body(comp List[u8], n int, codec int, exek int) List[u8]
     if codec == 1
-        return cm.decompress(comp, n, exek)
+        return cm.decompress(comp, n, if exek >= 4 then exek - 3 else exek)
     if codec == 2
         return lz.decompress(comp, n)
     fast.decompress(comp, n)
@@ -2154,7 +2161,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         arc := "{root}/p{engine}.clove"
         cmd_add(arc, ["{root}/prog"], 4096, engine, [])?
         a := parse_archive(fs.read_bytes(arc)?, arc)?
-        assert_eq(a.engines[0].shr(4), 1)
+        assert_eq(a.engines[0].shr(4), 3)
         cmd_extract(arc, "{root}/out{engine}")?
         assert(same_file("{root}/prog", "{root}/out{engine}/{root}/prog")?)
 
