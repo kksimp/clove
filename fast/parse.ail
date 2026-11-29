@@ -7,9 +7,11 @@ HMASK := 262143
 ## log2 of the positions without a match after which the parse steps one more byte.
 SKIP := 6
 
-## The hash of the 4-byte little-endian word at a position.
+## The hash of the 4-byte little-endian word at a position. v < 2^32, so the product is
+## under 2^62: `wrapping_mul` gives the value of `*` without its overflow test (here and
+## below, `wrapping_*` marks arithmetic shown not to wrap).
 fn hash4(v int) int
-    (v * 789008181).shr(32 - HBITS).bit_and(HMASK)
+    v.wrapping_mul(789008181).shr(32 - HBITS).bit_and(HMASK)
 
 ## The 4 bytes at each position as one little-endian word: n - 3 entries, so a word
 ## exists at every position a match can start. Built once per block.
@@ -37,13 +39,13 @@ fn match_len(w List[u32], a int, b int, limit int) int
     while k.wrapping_add(4) <= limit
         x := w[a.wrapping_add(k)].to_int().bit_xor(w[b.wrapping_add(k)].to_int())
         if x != 0
-            return k + low_zero_bytes(x)
+            return k.wrapping_add(low_zero_bytes(x))
         k = k.wrapping_add(4)
     if k == limit
         return k
-    e := limit - 4
-    x := w[a + e].to_int().bit_xor(w[b + e].to_int())
-    if x == 0 then limit else e + low_zero_bytes(x)
+    e := limit.wrapping_sub(4)
+    x := w[a.wrapping_add(e)].to_int().bit_xor(w[b.wrapping_add(e)].to_int())
+    if x == 0 then limit else e.wrapping_add(low_zero_bytes(x))
 
 ## The number of low zero bytes of a nonzero 32-bit value.
 fn low_zero_bytes(x int) int
@@ -58,29 +60,32 @@ fn low_zero_bytes(x int) int
 ## The first of the longest among `depth` chain entries wins. A candidate is measured only
 ## when its first 4 bytes match and so do the 4 bytes ending one past the best so far.
 fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int) int
-    if pos + MINLEN > n
+    # pos, n, c, best and the chain count are block offsets or small (< 2^30): the
+    # wrapping arithmetic cannot wrap
+    if pos.wrapping_add(MINLEN) > n
         return 0
-    limit := MAXLEN.min(n - pos)
-    lo := (pos - WINDOW).max(0)
+    limit := MAXLEN.min(n.wrapping_sub(pos))
+    lo := pos.wrapping_sub(WINDOW).max(0)
     wp := w[pos]
     mut best := MINLEN - 1
     mut bd := 0
     mut wb := wp
-    mut c := head[hash4(wp.to_int())].to_int() - 1
-    for _ in 0..depth
+    mut c := head[hash4(wp.to_int())].to_int().wrapping_sub(1)
+    mut left := depth
+    while left > 0
         if c < lo
             break
-        # c and best are block offsets (< 2^30): the wrapping arithmetic cannot wrap
         if w[c.wrapping_add(best).wrapping_sub(3)] == wb and w[c] == wp
             l := match_len(w, c, pos, limit)
             if l > best
                 best = l
-                bd = pos - c
+                bd = pos.wrapping_sub(c)
                 if l >= limit
                     break
-                wb = w[pos + best - 3]
+                wb = w[pos.wrapping_add(best).wrapping_sub(3)]
         c = prev[c].to_int().wrapping_sub(1)
-    if best < MINLEN then 0 else best + bd.shl(9)
+        left = left.wrapping_sub(1)
+    if best < MINLEN then 0 else best.wrapping_add(bd.shl(9))
 
 ## The same search with a head table of fewer than HBITS bits (mask `hm`), for a small
 ## block: a head bucket then chains the positions of several hashes, and the walk skips
