@@ -706,19 +706,28 @@ fn p_mlen(p List[int], base int, l int, ps int) int
 fn tree_prices(p List[int], base int, nbits int, mut pre List[int], mut out List[int], off int)
     top := (1).shl(nbits)
     tree_pre(p, base, nbits, mut pre, 0)
-    for v in 0..top
-        out[off + v] = pre[top + v]
+    # Wrapping operations: indexes under 2^20, prices under 2^20 (see price_run).
+    mut v := 0
+    while v < top
+        out[off.wrapping_add(v)] = pre[top.wrapping_add(v)]
+        v = v.wrapping_add(1)
 
 ## The prefix price of every node m of the nbits tree at `base`, into pre[off + m]:
 ## a value v's price is pre[off + 2^nbits + v].
 fn tree_pre(p List[int], base int, nbits int, mut pre List[int], off int)
     top := (1).shl(nbits)
     pre[off + 1] = 0
-    mut m := 2
-    while m < 2 * top
-        h := m.shr(1)
-        pre[off + m] = pre[off + h] + pb(p, base + h, m.bit_and(1))
-        m += 1
+    # Both children of node h at once: m = 2h prices bit 0 and m + 1 bit 1, as pb does,
+    # in the same order of m. Wrapping operations: indexes and prices under 2^20, a
+    # probability within 0..2048 (see price_run).
+    mut h := 1
+    while h < top
+        q := p[base.wrapping_add(h)]
+        c := pre[off.wrapping_add(h)]
+        m := off.wrapping_add(h.wrapping_mul(2))
+        pre[m] = c.wrapping_add(PRICE[q.shr(4)])
+        pre[m.wrapping_add(1)] = c.wrapping_add(PRICE[(2048).wrapping_sub(q).shr(4)])
+        h = h.wrapping_add(1)
 
 ## The prefix prices of the nodes on byte v's path through the literal tree at
 ## base, as tree_pre would write them, into lp[o + m]; with `matched`, instead the
@@ -742,13 +751,16 @@ fn lit_path(
     mut m := 1
     mut c := 0
     lp[oo + 1] = 0
+    # pb by hand, with wrapping operations: indexes and prices under 2^20, a probability
+    # within 0..2048 (see price_run).
     mut i := 7
     while i >= 0
         b := v.shr(i).bit_and(1)
-        c += pb(p, top + b * bs + m, b)
-        m = m * 2 + b
-        lp[oo + m] = c
-        i -= 1
+        q := p[top.wrapping_add(b.wrapping_mul(bs)).wrapping_add(m)]
+        c = c.wrapping_add(if b == 0 then PRICE[q.shr(4)] else PRICE[(2048).wrapping_sub(q).shr(4)])
+        m = m.wrapping_mul(2).wrapping_add(b)
+        lp[oo.wrapping_add(m)] = c
+        i = i.wrapping_sub(1)
 
 ## p_lit for a matched literal from lit_path's prices: the matched path down to
 ## the first bit i that differs from the match byte (hb[x] is x's highest set
@@ -773,11 +785,16 @@ fn len_prices(p List[int], base int, mut pre List[int], mut hi List[int], mut ou
         o := ps * MAXLEN
         tree_prices(p, base + 2 + ps * 8, 3, mut pre, mut out, o)
         tree_prices(p, base + 34 + ps * 8, 3, mut pre, mut out, o + 8)
-        for v in 0..8
-            out[o + v] += c0
-            out[o + 8 + v] += c1
-        for x in 16..MAXLEN - 1
-            out[o + x] = c2 + hi[x - 16]
+        # Wrapping operations: indexes under 2^12, prices under 2^20 (see price_run).
+        mut v := 0
+        while v < 8
+            out[o.wrapping_add(v)] = out[o.wrapping_add(v)].wrapping_add(c0)
+            out[o.wrapping_add(8).wrapping_add(v)] = out[o.wrapping_add(8).wrapping_add(v)].wrapping_add(c1)
+            v = v.wrapping_add(1)
+        mut x := 16
+        while x < MAXLEN - 1
+            out[o.wrapping_add(x)] = c2.wrapping_add(hi[x.wrapping_sub(16)])
+            x = x.wrapping_add(1)
 
 fn p_dist(p List[int], l int, d int) int
     s := slot_of(d)
@@ -980,6 +997,10 @@ fn bt_insert(
 
 ## Prices cost[at + ln] = c0 + lp[off + ln] for ln in lo..hi + 1, keeping the
 ## cheaper; a node packs its step as (code + 2) * 512 + length.
+## Bounds for the wrapping operations here and in the other price functions (the same
+## values as `+ - *` without an overflow test each): a bit price is under 2^12, a price
+## sum under 2^20 and c0 under 2^30; positions, offsets and table indexes are under 2^32
+## (a block is at most 1 GB) and code under 2^33, so no sum or product nears 2^63.
 fn price_run(
     mut cost List[int],
     mut node List[int],
@@ -993,16 +1014,16 @@ fn price_run(
 )
     # while, not for: inlined into a loop, a counted loop here gets a scan of lp per
     # call (native.bce.12) that costs more than the loop
-    nc := (code + 2) * 512 - at
-    dl := off - at
-    mut j := at + lo
-    e := at + hi
+    nc := code.wrapping_add(2).wrapping_mul(512).wrapping_sub(at)
+    dl := off.wrapping_sub(at)
+    mut j := at.wrapping_add(lo)
+    e := at.wrapping_add(hi)
     while j <= e
-        c := c0 + lp[j + dl]
+        c := c0.wrapping_add(lp[j.wrapping_add(dl)])
         if c < cost[j]
             cost[j] = c
-            node[j] = nc + j
-        j += 1
+            node[j] = nc.wrapping_add(j)
+        j = j.wrapping_add(1)
 
 ## The match length of each of the four repeat distances at node `at` (position
 ## p0), into rls[k], 0 when under two bytes. Returns the longest as k * 1024 + length.
@@ -1013,18 +1034,26 @@ fn rep_lens(d List[u8], nr List[int], mut rls List[int], at int, p0 int, lim int
     rls[3] = 0
     if lim < 2
         return 0
+    # Wrapping operations: positions and lengths are under 2^32 (see price_run), and
+    # q = p0 - rk is at least 1 where it is used.
     b0 := d[p0]
-    b1 := d[p0 + 1]
+    b1 := d[p0.wrapping_add(1)]
+    r0 := at.wrapping_mul(4)
     mut best := 0
     mut k := 0
     while k < 4
-        rk := nr[at * 4 + k]
-        if p0 > rk and d[p0 - rk - 1] == b0 and d[p0 - rk] == b1
-            rl := 2 + match_len(d, p0 - rk + 1, p0 + 2, lim - 2)
+        q := p0.wrapping_sub(nr[r0.wrapping_add(k)])
+        if q > 0 and d[q.wrapping_sub(1)] == b0 and d[q] == b1
+            rl := match_len(
+                d,
+                q.wrapping_add(1),
+                p0.wrapping_add(2),
+                lim.wrapping_sub(2),
+            ).wrapping_add(2)
             rls[k] = rl
             if rl > best.bit_and(1023)
-                best = k * 1024 + rl
-        k += 1
+                best = k.wrapping_mul(1024).wrapping_add(rl)
+        k = k.wrapping_add(1)
     best
 
 ## The four repeat distances at node `at`, each priced at every length up to its
@@ -1066,8 +1095,9 @@ fn price_matches(
     ps int,
     npre int,
 ) int
-    off := ps * MAXLEN - 2
-    # while, not for: a for nest here gets a data-range scan of a list on every call
+    off := ps.wrapping_mul(MAXLEN).wrapping_sub(2)
+    # while, not for: a for nest here gets a data-range scan of a list on every call.
+    # Bounds of the wrapping operations: see price_run.
     mut prevl := 1
     mut ci := 0
     while ci < nc
@@ -1077,20 +1107,34 @@ fn price_matches(
             mut key := dd
             mut c0 := npre
             if dd >= 64
-                key = 64 + slot_fast(slt, dd)
-                c0 += dal[dd.bit_and(15)]
-            code := (dd + 6) * 512
-            mut ln := prevl + 1
+                key = slot_fast(slt, dd).wrapping_add(64)
+                c0 = c0.wrapping_add(dal[dd.bit_and(15)])
+            # Lengths 2, 3 and 4 have their own distance price context (ln - 2).
+            code := dd.wrapping_add(6).wrapping_mul(512)
+            mut ln := prevl.wrapping_add(1)
             while ln <= 4 and ln <= ml2
-                c := c0 + dtab[(ln - 2) * 128 + key] + lpm[off + ln]
-                if c < cost[at + ln]
-                    cost[at + ln] = c
-                    node[at + ln] = code + ln
-                ln += 1
-            if ln <= ml2
-                price_run(mut cost, mut node, lpm, at, ln, ml2, off, c0 + dtab[384 + key], dd + 4)
+                c := c0
+                    .wrapping_add(dtab[ln.wrapping_sub(2).wrapping_mul(128).wrapping_add(key)])
+                    .wrapping_add(lpm[off.wrapping_add(ln)])
+                j := at.wrapping_add(ln)
+                if c < cost[j]
+                    cost[j] = c
+                    node[j] = code.wrapping_add(ln)
+                ln = ln.wrapping_add(1)
+            if ml2 >= 5
+                price_run(
+                    mut cost,
+                    mut node,
+                    lpm,
+                    at,
+                    ln,
+                    ml2,
+                    off,
+                    c0.wrapping_add(dtab[key.wrapping_add(384)]),
+                    dd.wrapping_add(4),
+                )
             prevl = ml2
-        ci += 1
+        ci = ci.wrapping_add(1)
     0
 
 ## slot_of by table: slt holds slot_of(v) for v < 8192.
@@ -1361,11 +1405,7 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
 ## `n` zero bytes. A filling comprehension costs 10 instructions a byte; doubling with
 ## `extend` copies a word at a time.
 fn zeros(n int) List[u8]
-    mut z := [(0).to_u8() for _ in 0..n.min(256)]
-    while z.len() < n
-        k := (n - z.len()).min(z.len())
-        z.extend(z[0..k])
-    z
+    [(0).to_u8() for _ in 0..n]
 
 ## The decoder reads at most one byte per bit and at most 52 bits per step (a
 ## literal is 9), so PAD zero bytes after the source cover any one step.
