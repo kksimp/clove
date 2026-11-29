@@ -19,9 +19,13 @@ fn words(d List[u8]) List[u32]
         return List[u32]()
     mut w := List[u32]()
     mut v := d[0].to_int().shl(8) + d[1].to_int().shl(16) + d[2].to_int().shl(24)
-    for i in 3..n
+    # a while loop, and a mask that tells the compiler the value fits: 16 instructions a
+    # byte, against 29 for a counted for with a checked conversion
+    mut i := 3
+    while i < n
         v = v.shr(8).bit_or(d[i].to_int().shl(24))
-        w.push(v.to_u32())
+        w.push(v.bit_and(4294967295).to_u32())
+        i += 1
     w
 
 ## How many bytes positions `a` < `b` share, from 4 (their first words are equal) up to
@@ -114,7 +118,7 @@ fn parse_into(
         if pos <= last
             h := hash4(w[pos].to_int())
             prev[pos] = head[h]
-            head[h] = (pos + 1).to_u32()
+            head[h] = (pos + 1).bit_and(4294967295).to_u32()
         if l == 0
             # incompressible stretches: after each 2^SKIP positions with no match, step one further
             step := 1 + misses.shr(SKIP)
@@ -138,7 +142,7 @@ fn parse_into(
                 if pos <= last
                     h := hash4(w[pos].to_int())
                     prev[pos] = head[h]
-                    head[h] = (pos + 1).to_u32()
+                    head[h] = (pos + 1).bit_and(4294967295).to_u32()
                 ml = f2.bit_and(511)
                 md = f2.shr(9)
         toks.push(256 + ml - MINLEN)
@@ -147,5 +151,122 @@ fn parse_into(
         for p in pos + 1..end
             h := hash4(w[p].to_int())
             prev[p] = head[h]
-            head[h] = (p + 1).to_u32()
+            head[h] = (p + 1).bit_and(4294967295).to_u32()
         pos += ml
+
+## Levels 1 and 2 (`parse_quick`): log2 of the hash buckets, and their count - 1.
+QBITS := 17
+QMASK := 131071
+
+## The 5 bytes at p as one int (p + 5 <= d.len()). Levels 1 and 2 read bytes, with no word
+## table: building one costs more than these parses spend probing.
+fn load5(d List[u8], p int) int
+    d[p].to_int()
+        + d[p + 1].to_int().shl(8)
+        + d[p + 2].to_int().shl(16)
+        + d[p + 3].to_int().shl(24)
+        + d[p + 4].to_int().shl(32)
+
+## The bucket of 5 bytes (a 64-bit multiplicative hash, top QBITS bits).
+fn qhash(k int) int
+    k.wrapping_mul(-7046029254386353131).shr(64 - QBITS).bit_and(QMASK)
+
+## How many bytes a < b share, up to `limit`, one byte per step.
+fn match_len_b(d List[u8], a int, b int, limit int) int
+    mut k := 0
+    while k < limit and d[a + k] == d[b + k]
+        k += 1
+    k
+
+## The longer match at p from the bucket's candidates, as length + distance * 512 (0 when
+## neither shares 4 bytes), and p entered into the bucket. `ways` is 1 or 2 candidates per
+## bucket, newest first.
+fn qprobe(d List[u8], mut head List[u32], p int, n int, ways int) int
+    k := load5(d, p)
+    k4 := k.bit_and(4294967295)
+    h := qhash(k) * ways
+    c0 := head[h].to_int() - 1
+    limit := MAXLEN.min(n - p) - 4
+    mut best := 0
+    if c0 >= 0 and p - c0 <= WINDOW and load5(d, c0).bit_and(4294967295) == k4
+        best = 4 + match_len_b(d, c0 + 4, p + 4, limit) + (p - c0).shl(9)
+    if ways == 2
+        c1 := head[h + 1].to_int() - 1
+        if c1 >= 0 and p - c1 <= WINDOW and load5(d, c1).bit_and(4294967295) == k4
+            l := 4 + match_len_b(d, c1 + 4, p + 4, limit)
+            if l > best.bit_and(511)
+                best = l + (p - c1).shl(9)
+        head[h + 1] = head[h]
+    head[h] = (p + 1).bit_and(4294967295).to_u32()
+    best
+
+## Enters position p, whose 5 bytes are k, into its bucket.
+fn qinsert(mut head List[u32], k int, p int, ways int)
+    h := qhash(k) * ways
+    if ways == 2
+        head[h + 1] = head[h]
+    head[h] = (p + 1).bit_and(4294967295).to_u32()
+
+## The parse of levels 1 and 2: one hash probe per position, no chain.
+## Level 1: one candidate per bucket, greedy, and only two positions inside each match
+## entered. Level 2: two candidates per bucket, the one-step lazy rule of level 3, and every
+## position entered.
+fn parse_quick(d List[u8], level int) Toks
+    ways := if level <= 1 then 1 else 2
+    mut head := [(0).to_u32() for _ in 0..(1).shl(QBITS) * ways]
+    mut toks := List[int]()
+    mut dists := List[int]()
+    quick_into(d, mut head, mut toks, mut dists, ways)
+    Toks(toks: toks, dists: dists)
+
+fn quick_into(d List[u8], mut head List[u32], mut toks List[int], mut dists List[int], ways int)
+    n := d.len()
+    last := n - 8
+    mut misses := 0
+    mut pos := 0
+    while pos <= last
+        mut f := qprobe(d, mut head, pos, n, ways)
+        if f == 0
+            # incompressible stretches: after each 2^SKIP positions with no match, step one further
+            step := 1 + misses.shr(SKIP)
+            misses += 1
+            stop := (pos + step).min(n)
+            while pos < stop
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
+            continue
+        misses = 0
+        if ways == 2 and f.bit_and(511) < 32 and pos + 1 <= last
+            # lazy: a longer match one byte later wins
+            f2 := qprobe(d, mut head, pos + 1, n, ways)
+            if f2.bit_and(511) > f.bit_and(511) + 1
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
+                f = f2
+        l := f.bit_and(511)
+        toks.push(256 + l - MINLEN)
+        dists.push(f.shr(9))
+        end := (pos + l).min(last + 1)
+        if ways == 1
+            if pos + 2 < end
+                qinsert(mut head, load5(d, pos + 2), pos + 2, 1)
+            if end - 2 > pos + 2
+                qinsert(mut head, load5(d, end - 2), end - 2, 1)
+        else
+            # every position, the 5-byte key rolled one byte at a time
+            mut p := pos + 1
+            if p < end
+                mut k := load5(d, p)
+                while true
+                    qinsert(mut head, k, p, 2)
+                    p += 1
+                    if p >= end
+                        break
+                    k = k.shr(8) + d[p + 4].to_int().shl(32)
+        pos += l
+    while pos < n
+        toks.push(d[pos].to_int())
+        dists.push(0)
+        pos += 1
