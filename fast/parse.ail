@@ -32,12 +32,13 @@ fn words(d List[u8]) List[u32]
 ## `limit` (4 or more, and b + limit <= n): 4 per step through the word table; the last
 ## step compares the word ending at `limit`, which overlaps bytes already known equal.
 fn match_len(w List[u32], a int, b int, limit int) int
+    # a, b, k are block offsets (< 2^30): the wrapping adds cannot wrap
     mut k := 4
-    while k + 4 <= limit
-        x := w[a + k].to_int().bit_xor(w[b + k].to_int())
+    while k.wrapping_add(4) <= limit
+        x := w[a.wrapping_add(k)].to_int().bit_xor(w[b.wrapping_add(k)].to_int())
         if x != 0
             return k + low_zero_bytes(x)
-        k += 4
+        k = k.wrapping_add(4)
     if k == limit
         return k
     e := limit - 4
@@ -69,7 +70,8 @@ fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int) 
     for _ in 0..depth
         if c < lo
             break
-        if w[c + best - 3] == wb and w[c] == wp
+        # c and best are block offsets (< 2^30): the wrapping arithmetic cannot wrap
+        if w[c.wrapping_add(best).wrapping_sub(3)] == wb and w[c] == wp
             l := match_len(w, c, pos, limit)
             if l > best
                 best = l
@@ -77,7 +79,7 @@ fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int) 
                 if l >= limit
                     break
                 wb = w[pos + best - 3]
-        c = prev[c].to_int() - 1
+        c = prev[c].to_int().wrapping_sub(1)
     if best < MINLEN then 0 else best + bd.shl(9)
 
 ## The same search with a head table of fewer than HBITS bits (mask `hm`), for a small
@@ -260,12 +262,14 @@ QBITS := 17
 
 ## The 5 bytes at p as one int (p + 5 <= d.len()). Levels 1 and 2 read bytes, with no word
 ## table: building one costs more than these parses spend probing.
+## (Indexes p + 4 < 2^62 and disjoint bits: wrapping_add and bit_or never lose a bit.)
 fn load5(d List[u8], p int) int
-    d[p].to_int()
-        + d[p + 1].to_int().shl(8)
-        + d[p + 2].to_int().shl(16)
-        + d[p + 3].to_int().shl(24)
-        + d[p + 4].to_int().shl(32)
+    d[p]
+        .to_int()
+        .bit_or(d[p.wrapping_add(1)].to_int().shl(8))
+        .bit_or(d[p.wrapping_add(2)].to_int().shl(16))
+        .bit_or(d[p.wrapping_add(3)].to_int().shl(24))
+        .bit_or(d[p.wrapping_add(4)].to_int().shl(32))
 
 ## The bucket of 5 bytes: a 64-bit multiplicative hash, its top `qb` bits.
 fn qhash(k int, qb int) int
@@ -273,9 +277,10 @@ fn qhash(k int, qb int) int
 
 ## How many bytes a < b share, up to `limit`, one byte per step.
 fn match_len_b(d List[u8], a int, b int, limit int) int
+    # a, b, k are block offsets (< 2^30): the wrapping adds cannot wrap
     mut k := 0
-    while k < limit and d[a + k] == d[b + k]
-        k += 1
+    while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
+        k = k.wrapping_add(1)
     k
 
 ## The longer match at p from the bucket's candidates, as length + distance * 512 (0 when
