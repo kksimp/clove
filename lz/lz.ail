@@ -1405,11 +1405,7 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
 ## `n` zero bytes. A filling comprehension costs 10 instructions a byte; doubling with
 ## `extend` copies a word at a time.
 fn zeros(n int) List[u8]
-    mut z := [(0).to_u8() for _ in 0..n.min(256)]
-    while z.len() < n
-        k := (n - z.len()).min(z.len())
-        z.extend(z[0..k])
-    z
+    [(0).to_u8() for _ in 0..n]
 
 ## The decoder reads at most one byte per bit and at most 52 bits per step (a
 ## literal is 9), so PAD zero bytes after the source cover any one step.
