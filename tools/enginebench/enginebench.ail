@@ -2,7 +2,8 @@
 ## container, search index or filter around it. For timing a match finder or parser
 ## change and for checking that it kept the bytes.
 ##   enginebench MODE FILE [BLOCK_KB] [RUNS]
-## MODE is fast, lz or opt, with the settings `clove a -m MODE` uses. BLOCK_KB defaults
+## MODE is fast, lz or opt, with the settings `clove a -m MODE` uses, or fastN for
+## `fast.compress_level(blk, N)`. BLOCK_KB defaults
 ## to 4096 and RUNS to 1; the times are the fastest of RUNS.
 ## Prints one line: MODE, packed bytes, compress ms, decompress ms and `sum`, a hash of
 ## every packed block. The same sum before and after a change means the same bytes.
@@ -17,19 +18,21 @@ use lz
 fn pack_block(mode str, blk List[u8]) List[u8]
     if mode == "fast"
         return fast.compress(blk, 8)
+    if mode.starts_with("fast")
+        return fast.compress_level(blk, mode.chars()[4..].join("").to_int() else 3)
     if mode == "lz"
         return lz.compress(blk, 5)
     lz.compress_tuned(blk, 32, 8)
 
 fn unpack_block(mode str, c List[u8], n int) List[u8]
-    if mode == "fast"
+    if mode.starts_with("fast")
         return fast.decompress(c, n)
     lz.decompress(c, n)
 
 fn main() !
     args := env.args()
-    if args.len() < 2 or (args[0] != "fast" and args[0] != "lz" and args[0] != "opt")
-        print("usage: enginebench fast|lz|opt FILE [BLOCK_KB] [RUNS]")
+    if args.len() < 2 or (not args[0].starts_with("fast") and args[0] != "lz" and args[0] != "opt")
+        print("usage: enginebench fast|fastN|lz|opt FILE [BLOCK_KB] [RUNS]")
         return
     mode := args[0]
     data := fs.read_bytes(args[1])?
