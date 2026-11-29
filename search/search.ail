@@ -39,48 +39,100 @@ fn le(mut out List[int], v int, nbytes int)
     for i in 0..nbytes
         out.push(v.shr(8 * i).bit_and(255))
 
-fn popcount(xs List[int]) int
+## Set bits of a 32-bit word.
+fn pop32(x int) int
+    mut v := x - x.shr(1).bit_and(1431655765)
+    v = v.bit_and(858993459) + v.shr(2).bit_and(858993459)
+    v = (v + v.shr(4)).bit_and(252645135)
+    (v * 16843009).bit_and(4294967295).shr(24)
+
+## Set bits of words[0..m] OR words[m..2m] (the filter folded in half).
+fn pop_folded(words List[int], m int) int
     mut n := 0
-    for x in xs
-        mut v := x
-        while v != 0
-            v = v.bit_and(v - 1)
-            n += 1
+    for j in 0..m
+        n += pop32(words[j].bit_or(words[j + m]))
     n
 
-fn fold_half(bm List[int]) List[int]
-    h := bm.len() / 2
-    [bm[j].bit_or(bm[j + h]) for j in 0..h]
+## For each byte value: its ASCII lower case in bits 0-7, plus 2^24 for a NUL and 2^40 for
+## a newline. Summed over at most CHUNK bytes, bits 40 and up count the newlines (the
+## rest stays below 2^39); ORed, bit 24 says a NUL was seen.
+fn byte_table() List[int]
+    [
+        lower(c) + (if c == 0 then 16777216 else 0) + (if c == 10 then 1099511627776 else 0)
+        for c in 0..256
+    ]
+
+## Bytes summed in one step of `entry` (keeps the sum's fields apart).
+CHUNK := 16384
 
 ## The trailer entry of the block data[s..e]: counts and Bloom filter, shrunk while sparse.
+## One pass rolls the trigram a byte at a time and counts newlines and NULs through
+## `byte_table`; the filter is kept as 32-bit words (bit q in word q / 32), and a fold ORs
+## the top half of the words onto the bottom half. `slot` gives the same bits.
 pub fn entry(data bytes, s int, e int) List[int]
-    mut bm := [0 for _ in 0..(pow2(MAXK) / 8)]
+    n := data.len()
+    tab := byte_table()
     mut nl := 0
-    mut text := 1
-    for i in s..e
-        c := data[i].to_int()
-        if c == 10
-            nl += 1
-        if c == 0
-            text = 0
-        if i + 2 < data.len()
-            p := slot(c, data[i + 1].to_int(), data[i + 2].to_int())
-            bm[p.shr(3)] = bm[p.shr(3)].bit_or(pow2(p.bit_and(7)))
+    mut flags := 0
+    for i in s..(s + 2).min(e)
+        v := tab[data[i].to_int()]
+        nl += v.shr(40)
+        flags = flags.bit_or(v)
+    # Trigrams start at s..stop; one that starts in the block's last two bytes ends in the
+    # next block. The loop counts on the byte each step loads, data[s + 2..stop + 2]; the
+    # bytes of that range past e are the next block's and are taken off after.
+    stop := e.min(n - 2)
+    mut words := [0 for _ in 0..(pow2(MAXK) / 32)]
+    if s < stop
+        mut t := tab[data[s].to_int()].bit_and(255).shl(8) + tab[data[s + 1].to_int()].bit_and(255)
+        mut lo := s
+        while lo < stop
+            hi := (lo + CHUNK).min(stop)
+            mut acc := 0
+            for i in lo..hi
+                v := tab[data[i + 2].to_int()]
+                acc += v
+                flags = flags.bit_or(v)
+                t = (t.shl(8) + v).bit_and(16777215)
+                p := (t * 2654435761).bit_and(4294967295).shr(17)
+                w := p.shr(5)
+                words[w] = words[w].bit_or(1.shl(p.bit_and(31)))
+            nl += acc.shr(40)
+            lo = hi
+        for i in e.max(s + 2)..stop + 2
+            if data[i] == 10
+                nl -= 1
+            elif data[i] == 0
+                # This NUL is the next block's; recount the block's own.
+                flags = 0
+                for j in s..e
+                    if data[j] == 0
+                        flags = 16777216
+    else
+        for i in s + 2..e
+            v := tab[data[i].to_int()]
+            nl += v.shr(40)
+            flags = flags.bit_or(v)
     mut out := List[int]()
     le(mut out, nl, 4)
-    out.push(text)
-    if text == 0
+    if flags.shr(24).bit_and(1) == 1
+        out.push(0)
         out.push(0)
         return out
+    out.push(1)
+    mut m := words.len()
     mut k := MAXK
     while k > MINK
-        half := fold_half(bm)
-        if popcount(half) * 10 > half.len() * 8 * 3
+        h := m / 2
+        if pop_folded(words, h) * 10 > h * 32 * 3
             break
-        bm = half
+        for j in 0..h
+            words[j] = words[j].bit_or(words[j + h])
+        m = h
         k -= 1
     out.push(k)
-    out.extend(bm)
+    for j in 0..m
+        le(mut out, words[j], 4)
     out
 
 ## The bytes appended after the last block, given every file's entries joined.
@@ -252,3 +304,68 @@ pub fn newlines(buf bytes, lo int, hi int) int
 
 @test fn slots_fold_case()
     assert_eq(slot(65, 66, 67), slot(97, 98, 99))
+
+fn popcount(xs List[int]) int
+    mut n := 0
+    for x in xs
+        mut v := x
+        while v != 0
+            v = v.bit_and(v - 1)
+            n += 1
+    n
+
+fn fold_half(bm List[int]) List[int]
+    h := bm.len() / 2
+    [bm[j].bit_or(bm[j + h]) for j in 0..h]
+
+## The byte-at-a-time filter `entry` replaced, kept to check that it gives the same bits.
+fn entry_reference(data bytes, s int, e int) List[int]
+    mut bm := [0 for _ in 0..(pow2(MAXK) / 8)]
+    mut nl := 0
+    mut text := 1
+    for i in s..e
+        c := data[i].to_int()
+        if c == 10
+            nl += 1
+        if c == 0
+            text = 0
+        if i + 2 < data.len()
+            p := slot(c, data[i + 1].to_int(), data[i + 2].to_int())
+            bm[p.shr(3)] = bm[p.shr(3)].bit_or(pow2(p.bit_and(7)))
+    mut out := List[int]()
+    le(mut out, nl, 4)
+    out.push(text)
+    if text == 0
+        out.push(0)
+        return out
+    mut k := MAXK
+    while k > MINK
+        half := fold_half(bm)
+        if popcount(half) * 10 > half.len() * 8 * 3
+            break
+        bm = half
+        k -= 1
+    out.push(k)
+    out.extend(bm)
+    out
+
+@test fn entry_matches_the_reference()
+    mut seed := 12345
+    for size in [1, 2, 3, 7, 300, 5000, 70000]
+        for kind in 0..3
+            mut raw := List[u8]()
+            for _ in 0..size
+                seed = (seed * 1103515245 + 12345).bit_and(2147483647)
+                v := seed.shr(16)
+                c := if kind == 0 then 97 + v % 26 else if kind == 1 then v % 256 else 32 + v % 64
+                raw.push(c.to_u8())
+            data := bytes.from_list(raw)
+            for cut in [0, size / 3, size - 1]
+                if cut >= 0 and cut < size
+                    assert_eq(entry(data, cut, size), entry_reference(data, cut, size))
+                    assert_eq(entry(data, 0, cut + 1), entry_reference(data, 0, cut + 1))
+    # A NUL or newline just past the block belongs to the next block.
+    d := b"ab\ncd\x00\n"
+    assert_eq(entry(d, 0, 5), entry_reference(d, 0, 5))
+    assert_eq(entry(d, 0, 4), entry_reference(d, 0, 4))
+    assert_eq(entry(d, 0, 5)[4], 1)
