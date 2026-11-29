@@ -333,7 +333,7 @@ fn depth_of(level int) int
     if level == 4
         return 24
     if level == 5
-        return 32
+        return 40
     64
 
 fn lazy_of(level int) int
