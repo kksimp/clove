@@ -1165,12 +1165,16 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
             if links.len() > 0
                 gather_links(a, i, out.blocks[i - lo], links, mut targets)
         lo = hi
-    for f in a.files
-        if f.dup >= 0 and f.name != a.files[f.dup].name
-            fs.copy(dest_of(dir, a.files[f.dup].name), dest_of(dir, f.name))?
+    copy_dups(a, dir)?
     finish(a, dir, links, targets)?
     for f in a.files
         print("{f.name}")
+
+## Writes each duplicate as a copy of its file, once every file is written.
+fn copy_dups(a Archive, dir str) ! fs.IoError
+    for f in a.files
+        if f.dup >= 0 and f.name != a.files[f.dup].name
+            fs.copy(dest_of(dir, a.files[f.dup].name), dest_of(dir, f.name))?
 
 ## The packed bytes of a file: its share of each block it lies in (0 for a duplicate).
 fn packed_of(a Archive, f FileEnt) int
@@ -1927,9 +1931,13 @@ fn inplace_run(archive str, dir str, per int, stop int) bool ! CloveError | fs.I
         if fresh
             fs.write_bytes(side, head)?
             fs.sync(side)?
+    # A duplicate's end is its predecessor's, so `ends` stays ascending; it is copied at the end.
     mut ends := List[int]()
+    mut last_end := 0
     for f in a.files
-        ends.push(f.off + f.size)
+        if f.dup < 0
+            last_end = f.off + f.size
+        ends.push(last_end)
     mut spare := 0
     mut hi := done
     mut batches := 0
@@ -1958,6 +1966,7 @@ fn inplace_run(archive str, dir str, per int, stop int) bool ! CloveError | fs.I
         spare = spare.max(raw)
         hi = lo
         batches += 1
+    copy_dups(a, dir)?
     finish(a, dir, links, targets)?
     fs.remove(archive)?
     if fs.exists(side)
@@ -2011,7 +2020,7 @@ fn inplace_spill(
     mut k := lower_bound(ends, bs + 1)
     while k < a.files.len() and a.files[k].off < be
         f := a.files[k]
-        if f.kind == 0 and f.size > 0
+        if f.kind == 0 and f.size > 0 and f.dup < 0
             lo := f.off.max(bs)
             hi := (f.off + f.size).min(be)
             piece := if lo == bs and hi == be then blk else blk[lo - bs..hi - bs]
@@ -2634,6 +2643,11 @@ fn same_file(a str, b str) bool ! fs.IoError
         "b/near.bin",
     ]
         assert(same_file("{root}/in/{f}", "{root}/out/{root}/in/{f}")?)
+    # In place too: a duplicate is copied once its file is whole.
+    fs.write_bytes("{root}/ip.clove", fs.read_bytes(arc)?)?
+    cmd_extract_in_place("{root}/ip.clove", "{root}/ip")?
+    for f in ["a/x.txt", "b/x.txt", "a/big.bin", "b/big.bin", "b/near.bin"]
+        assert(same_file("{root}/in/{f}", "{root}/ip/{root}/in/{f}")?)
     part := read_part(arc, a, "{root}/in/b/big.bin", 4000, 9000)?
     assert(part == big[4000..9000])
     # The text files share a block with binary bytes, so grep looks at binary blocks (-a).
