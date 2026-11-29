@@ -773,31 +773,47 @@ fn price_run(
             node[j] = nc + j
         j += 1
 
-## The four repeat distances at node `at` (position p0): each that matches at least
-## two bytes is priced at every length up to its match length.
+## The match length of each of the four repeat distances at node `at` (position
+## p0), into rls[k], 0 when under two bytes. Returns the longest as k * 1024 + length.
+fn rep_lens(d List[u8], nr List[int], mut rls List[int], at int, p0 int, lim int) int
+    rls[0] = 0
+    rls[1] = 0
+    rls[2] = 0
+    rls[3] = 0
+    if lim < 2
+        return 0
+    b0 := d[p0]
+    b1 := d[p0 + 1]
+    mut best := 0
+    mut k := 0
+    while k < 4
+        rk := nr[at * 4 + k]
+        if p0 > rk and d[p0 - rk - 1] == b0 and d[p0 - rk] == b1
+            rl := 2 + match_len(d, p0 - rk + 1, p0 + 2, lim - 2)
+            rls[k] = rl
+            if rl > best.bit_and(1023)
+                best = k * 1024 + rl
+        k += 1
+    best
+
+## The four repeat distances at node `at`, each priced at every length up to its
+## match length in rls (rep_lens).
 fn price_reps(
-    d List[u8],
-    nr List[int],
+    rls List[int],
     trep List[int],
     lpr List[int],
     mut cost List[int],
     mut node List[int],
     at int,
-    p0 int,
-    lim int,
     i int,
     base int,
 ) int
-    if lim < 2
-        return 0
-    b0 := d[p0]
-    b1 := d[p0 + 1]
     off := i.bit_and(3) * MAXLEN - 2
-    for k in 0..4
-        rk := nr[at * 4 + k]
-        if p0 > rk and d[p0 - rk - 1] == b0 and d[p0 - rk] == b1
-            rl := 2 + match_len(d, p0 - rk + 1, p0 + 2, lim - 2)
-            price_run(mut cost, mut node, lpr, at, 2, rl, off, base + trep[i * 4 + k], k)
+    mut k := 0
+    while k < 4
+        if rls[k] >= 2
+            price_run(mut cost, mut node, lpr, at, 2, rls[k], off, base + trep[i * 4 + k], k)
+        k += 1
     0
 
 ## Every length of the nc matches in cl/cd at node `at`, each length at the shortest
@@ -875,6 +891,7 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
     mut nr := [0 for _ in 0..4 * (OPT + 1)]
     mut cl := [0 for _ in 0..MAXLEN + 1]
     mut cd := [0 for _ in 0..MAXLEN + 1]
+    mut rls := [0, 0, 0, 0]
     mut lpm := [0 for _ in 0..4 * MAXLEN]
     mut lpr := [0 for _ in 0..4 * MAXLEN]
     mut pre := [0 for _ in 0..512]
@@ -990,8 +1007,19 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
             ps := p0.bit_and(3)
             ix := st * 4 + ps
             base := cost[at]
-            if nc > 0 and cl[nc - 1] >= NICE and at + cl[nc - 1] <= w
-                ln := cl[nc - 1]
+            lim := MAXLEN.min(n - p0).min(w - at)
+            lr := rep_lens(d, nr, mut rls, at, p0, lim)
+            # a repeat or match of NICE bytes or more is taken whole, the repeat when it
+            # is as long
+            mut ln := 0
+            mlong := nc > 0 and cl[nc - 1] >= NICE and at + cl[nc - 1] <= w
+            if lr.bit_and(1023) >= NICE and (not mlong or lr.bit_and(1023) >= cl[nc - 1])
+                ln = lr.bit_and(1023)
+                k := lr.shr(10)
+                cost[at + ln] = base + trep[ix * 4 + k] + lpr[ps * MAXLEN + ln - 2]
+                node[at + ln] = (k + 2) * 512 + ln
+            elif mlong
+                ln = cl[nc - 1]
                 dd := cd[nc - 1]
                 cost[at + ln] = base
                     + pb(e.p, IS_MATCH + st * 4 + ps, 1)
@@ -999,6 +1027,7 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                     + p_mlen(e.p, LEN_MATCH, ln - 2, ps)
                     + p_dist(e.p, ln - 2, dd)
                 node[at + ln] = (dd + 6) * 512 + ln
+            if ln > 0
                 for k in 1..ln
                     q := p0 + k
                     if q + MINLEN <= n
@@ -1059,8 +1088,7 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                 if sc < cost[at + 1]
                     cost[at + 1] = sc
                     node[at + 1] = 1
-            lim := MAXLEN.min(n - p0).min(w - at)
-            price_reps(d, nr, trep, lpr, mut cost, mut node, at, p0, lim, ix, base)
+            price_reps(rls, trep, lpr, mut cost, mut node, at, ix, base)
             if nc > 0
                 price_matches(
                     cl,
