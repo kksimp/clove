@@ -25,7 +25,6 @@ LL := 12
 TL := 4096
 LD := 10
 TD := 1024
-HBITS := 16
 
 ## Length code for v = len - MINLEN: 0..7 direct, then 4 codes per power of two.
 fn len_code(v int) int
