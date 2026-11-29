@@ -762,14 +762,16 @@ fn price_run(
 )
     # while, not for: inlined into a loop, a counted loop here gets a scan of lp per
     # call (native.bce.12) that costs more than the loop
-    nc := (code + 2) * 512
-    mut ln := lo
-    while ln <= hi
-        c := c0 + lp[off + ln]
-        if c < cost[at + ln]
-            cost[at + ln] = c
-            node[at + ln] = nc + ln
-        ln += 1
+    nc := (code + 2) * 512 - at
+    dl := off - at
+    mut j := at + lo
+    e := at + hi
+    while j <= e
+        c := c0 + lp[j + dl]
+        if c < cost[j]
+            cost[j] = c
+            node[j] = nc + j
+        j += 1
 
 ## The four repeat distances at node `at` (position p0): each that matches at least
 ## two bytes is priced at every length up to its match length.
