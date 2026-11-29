@@ -247,15 +247,13 @@ fn insert(mut head List[int], mut prev List[int], d List[u8], pos int, n int)
         prev[pos] = head[h]
         head[h] = pos + 1
 
-## Compresses `d` into a self-contained block. `depth` is the hash chain length
-## (8 for the fast mode).
-pub fn compress(d List[u8], depth int) List[u8]
+## The LZ parse of `d` into `toks` and `dists`: a literal is its byte, a match is
+## 256 + (len - MINLEN) with its distance beside it (0 beside a literal). `depth` is the
+## hash chain length (8 for the fast mode).
+fn parse(d List[u8], depth int, mut toks List[int], mut dists List[int])
     n := d.len()
     mut head := [0 for _ in 0..(1).shl(HBITS)]
     mut prev := [0 for _ in 0..n]
-    # tokens: a literal is its byte, a match is 256 + (len - MINLEN) with the distance beside it
-    mut toks := List[int]()
-    mut dists := List[int]()
     mut pos := 0
     while pos < n
         t := find(d, head, prev, pos, n, depth)
@@ -285,6 +283,13 @@ pub fn compress(d List[u8], depth int) List[u8]
         for k in 1..ml
             insert(mut head, mut prev, d, pos + k, n)
         pos += ml
+
+## Compresses `d` into a self-contained block. `depth` is the hash chain length
+## (8 for the fast mode).
+pub fn compress(d List[u8], depth int) List[u8]
+    mut toks := List[int]()
+    mut dists := List[int]()
+    parse(d, depth, mut toks, mut dists)
     # symbols and frequencies
     mut flit := [0 for _ in 0..NLIT]
     mut fdist := [0 for _ in 0..NDIST]
