@@ -1036,6 +1036,8 @@ fn grep_in(
     mut scanned := [false for _ in 0..nblk]
     mut ni := 0
     mut dropped := 0
+    # where each file starts in the stream: a line ends there, newline or not
+    fstarts := [f.off for f in a.files]
     for t in 0..fidx.len()
         f := a.files[fidx[t]]
         first := first_block(f, a.bsize)
@@ -1083,7 +1085,13 @@ fn grep_in(
                         return Bad(why: "{f.name}: block {h - first} is damaged")
                 own := blk[g]
                 buf := if top > g then own + blk[top] else own
-                hits[g] = search.scan(buf, own.len(), pb, fold)
+                gbs := g * a.bsize
+                mut starts := List[int]()
+                mut fs0 := lower_bound(fstarts, gbs + 1)
+                while fs0 < fstarts.len() and fstarts[fs0] < gbs + buf.len()
+                    starts.push(fstarts[fs0] - gbs)
+                    fs0 += 1
+                hits[g] = search.scan(buf, own.len(), pb, fold, starts)
                 cat[g] = buf
                 scanned[g] = true
             buf := cat[g]
@@ -1630,6 +1638,23 @@ fn same_file(a str, b str) bool ! fs.IoError
         assert(same_file("{root}/in/f{k:0>2}.txt", "{root}/out/{root}/in/f{k:0>2}.txt")?)
     one := read_part(arc, load_archive(arc)?, "{root}/in/f07.txt", 7, 20)?
     assert_eq(one.text(), fs.read_text("{root}/in/f07.txt")?.slice(7, 20))
+
+## A file with no final newline ends its last line: a match there does not hide one at the
+## start of the next file in the same block.
+@needs(fs) @test fn a_file_end_ends_the_line()
+    root := "{TEST_DIR}/noeol"
+    fs.make_dir("{root}/in")?
+    fs.write_text("{root}/in/a.txt", "x needle")?
+    fs.write_text("{root}/in/b.txt", "needle one\nneedle two\n")?
+    arc := "{root}/t.clove"
+    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
+    r := run_grep(arc, "needle", false, false, 100, "")?
+    assert_eq(r.hits.len(), 3)
+    assert(r.hits[0].file.ends_with("a.txt"))
+    assert_eq(r.hits[1].line, 1)
+    assert_eq(r.hits[1].offset, 0)
+    assert_eq(r.hits[1].text, "needle one")
+    assert_eq(r.hits[2].line, 2)
 
 @needs(fs) @test fn range_reads_at_block_boundaries()
     root := "{TEST_DIR}/range"
