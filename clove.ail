@@ -60,7 +60,7 @@ USAGE := """
       x [--in-place] ARCHIVE [DIR]      extract into DIR (default .); --in-place gives the archive's
                                         space back as it goes (one batch of blocks spare) and removes it
       l [--json] ARCHIVE                list
-      t [--json] ARCHIVE                test every block
+      t ARCHIVE                         test every block
       read ARCHIVE FILE [--range A:B] [--out PATH]
                                         part of one file; only the blocks it needs are decoded
       grep [--json] [-i] [-a] [--max N] [--file NAME] ARCHIVE TEXT
@@ -68,6 +68,9 @@ USAGE := """
       describe [--json] ARCHIVE         files, kinds, line counts, engines, index size
       serve                             MCP server on stdin/stdout (tools clove_list, clove_describe, clove_read, clove_grep)
       bench FILE [-m fast|opt|max] [-b BLOCK_KB]   ratio, speed and round-trip check
+      --json, -q                        with a, c, x, d, t: one JSON summary (entries, bytes_in,
+                                        bytes_out, blocks, ms) instead of the per-file lines, or
+                                        nothing on success (-q wins over --json)
       -t N                              with any command: at most N threads (default every core,
                                         or AIL_THREADS); the archive's bytes are the same for any N
     """
@@ -97,9 +100,12 @@ struct FileEnt
     dup int
     nul bool
 
+## `plain`: every name is printable ASCII with no quote or backslash, so JSON writes it
+## as it is (false when the names were not read).
 struct Archive
     bsize int
     total int
+    plain bool
     files List[FileEnt]
     offs List[int]
     clens List[int]
@@ -422,12 +428,20 @@ fn unzz(v int) int
 ## range-checked before use, so a damaged archive gives a `clove.format` error,
 ## never a trap.
 fn load_archive(path str) Archive ! CloveError | fs.IoError
+    load_some(path, ALL)
+
+## `load_archive` with only the index columns in `need` (see ALL); the others stay 0 or "".
+fn load_some(path str, need int) Archive ! CloveError | fs.IoError
+    load_find(path, need, "")
+
+## `load_some`; without NEED_NAMES, the entry named `find` (if any) still gets its name.
+fn load_find(path str, need int, find str) Archive ! CloveError | fs.IoError
     b := fs.read_range(path, 0, 262144)?
     h := parse_head(b, path)?
     if h.dstart <= b.len()
-        return parse_archive(b, path)
+        return parse_some(b, path, need, find)
     whole := fs.read_range(path, 0, h.dstart)?
-    parse_archive(whole, path)
+    parse_some(whole, path, need, find)
 
 ## The fixed part of the index; `dstart` is where the packed index ends and the data starts.
 struct Head
@@ -494,14 +508,118 @@ fn index_body(b bytes, h Head) bytes ! CloveError
         return Bad(why: "the index is damaged (length or CRC)")
     bytes.from_list(raw)
 
-## Reads `n` varints at `p` (one column of the index).
+## Reads `n` varints at `p` (one column of the index) and moves `p` past them. Each is at
+## most 8 bytes (56 bits), so a damaged one can never overflow.
 fn column(r bytes, mut p int, n int) List[int] ! CloveError
-    mut out := List[int]()
-    for _ in 0..n
-        out.push(rv(r, mut p)?)
+    mut out := [0 for _ in 0..n]
+    mut q := p
+    m := r.len()
+    mut i := 0
+    while i < n
+        mut v := 0
+        mut sh := 0
+        mut c := 128
+        while c >= 128
+            if q >= m
+                return Bad(why: "truncated at byte {q}")
+            if sh >= 56
+                return Bad(why: "varint too long at byte {q}")
+            c = r[q].to_int()
+            q += 1
+            v += c.bit_and(127).shl(sh)
+            sh += 7
+        out[i] = v
+        i += 1
+    p = q
     out
 
+## Moves `p` past `n` varints without keeping them.
+fn skip_column(r bytes, mut p int, n int) ! CloveError
+    mut q := p
+    mut left := n
+    m := r.len()
+    while left > 0
+        if q >= m
+            return Bad(why: "truncated at byte {q}")
+        if r[q] < 128
+            left -= 1
+        q += 1
+    p = q
+
+## Index columns a command can ask `parse_some` for; sizes, kinds and the block table are
+## always read. A column left out is skipped, its fields 0 (names "").
+NEED_NAMES := 1
+NEED_MODES := 2
+NEED_TIMES := 4
+NEED_LINES := 8
+ALL := 15
+
 fn parse_archive(b bytes, path str) Archive ! CloveError
+    parse_some(b, path, ALL, "")
+
+## The names of the index, front-coded: entry i shares `shares[i]` bytes with entry i - 1
+## and adds `slens[i]` bytes from `r` at `p`, which moves past them.
+fn names_of(r bytes, mut p int, shares List[int], slens List[int]) List[str] ! CloveError
+    n := shares.len()
+    mut names := List[str]()
+    mut prev := b""
+    mut i := 0
+    while i < n
+        sh := shares[i]
+        sl := slens[i]
+        if sh > prev.len() or sl > r.len() - p
+            return Bad(why: "the name of entry {i} does not fit the index")
+        if sh + sl > 65535
+            return Bad(why: "the name of entry {i} is longer than 64 KB")
+        nb := if sh == 0 then r[p..p + sl] else prev[0..sh] + r[p..p + sl]
+        p += sl
+        names.push(nb.to_str() else return Bad(why: "the name of entry {i} is not UTF-8"))
+        prev = nb
+        i += 1
+    names
+
+## Are r[lo..hi] all printable ASCII other than `"` and `\`? Every name is made of these
+## bytes (front coding only copies them), so then no name needs a JSON escape.
+fn plain_ascii(r bytes, lo int, hi int) bool
+    mut i := lo
+    while i < hi
+        c := r[i]
+        if c < 32 or c > 126 or c == 34 or c == 92
+            return false
+        i += 1
+    true
+
+## A name as a JSON string literal: as it is when the archive's names are plain.
+fn jname(a Archive, s str) str
+    if a.plain then "\"{s}\"" else js(s)
+
+## The entry whose name is `target`, or -1, found in the front-coded names without
+## building any: `m` is how many leading bytes the previous name shares with `target`.
+## `p` moves past the names.
+fn find_name(r bytes, mut p int, shares List[int], slens List[int], target bytes) int ! CloveError
+    n := shares.len()
+    t := target.len()
+    mut found := -1
+    mut m := 0
+    mut plen := 0
+    mut i := 0
+    while i < n
+        sh := shares[i]
+        sl := slens[i]
+        if sh > plen or sl > r.len() - p
+            return Bad(why: "the name of entry {i} does not fit the index")
+        if sh <= m
+            m = sh
+            while m < t and m - sh < sl and r[p + m - sh] == target[m]
+                m += 1
+        if found < 0 and m == t and sh + sl == t
+            found = i
+        p += sl
+        plen = sh + sl
+        i += 1
+    found
+
+fn parse_some(b bytes, path str, need int, find str) Archive ! CloveError
     h := parse_head(b, path)?
     r := index_body(b, h)?
     total := h.total
@@ -510,45 +628,75 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
     # Columns, in the order index_raw writes them; each read is bounded by the body,
     # so a damaged count fails as truncation.
     mut p := 0
-    shares := column(r, mut p, n)?
-    slens := column(r, mut p, n)?
     mut names := List[str]()
-    mut prev := b""
-    for i in 0..n
-        if shares[i] > prev.len() or slens[i] > r.len() - p
-            return Bad(why: "the name of entry {i} does not fit the index")
-        nb := if shares[i] == 0 then r[p..p + slens[i]] else prev[0..shares[i]] + r[p..p + slens[i]]
-        p += slens[i]
-        if nb.len() > 65535
-            return Bad(why: "the name of entry {i} is longer than 64 KB")
-        names.push(nb.to_str() else return Bad(why: "the name of entry {i} is not UTF-8"))
-        prev = nb
+    mut plain := false
+    if need.bit_and(NEED_NAMES) != 0
+        shares := column(r, mut p, n)?
+        slens := column(r, mut p, n)?
+        p0 := p
+        names = names_of(r, mut p, shares, slens)?
+        plain = plain_ascii(r, p0, p)
+    else
+        mut found := -1
+        if find != ""
+            shares := column(r, mut p, n)?
+            slens := column(r, mut p, n)?
+            found = find_name(r, mut p, shares, slens, find.to_bytes())?
+        else
+            skip_column(r, mut p, n)?
+            slens := column(r, mut p, n)?
+            mut sum := 0
+            for v in slens
+                sum += v
+            if sum > r.len() - p
+                return Bad(why: "the names do not fit the index")
+            p += sum
+        names = ["" for _ in 0..n]
+        if found >= 0
+            names[found] = find
     if n > r.len() - p
         return Bad(why: "truncated index: {n} kinds at byte {p}")
-    kinds := to_ints(r[p..p + n])
+    kp := p
     p += n
     mut ndup := 0
-    for k in kinds
-        if k.bit_and(3) == 3
+    for k in kp..kp + n
+        if r[k].to_int().bit_and(3) == 3
             ndup += 1
     dists := column(r, mut p, ndup)?
     sizes := column(r, mut p, n)?
-    modes := column(r, mut p, n)?
-    mdeltas := column(r, mut p, n)?
-    nl0s := column(r, mut p, n)?
-    nlss := column(r, mut p, n)?
+    zeros := [0 for _ in 0..n]
+    mut modes := zeros
+    if need.bit_and(NEED_MODES) != 0
+        modes = column(r, mut p, n)?
+    else
+        skip_column(r, mut p, n)?
+    mut mdeltas := zeros
+    if need.bit_and(NEED_TIMES) != 0
+        mdeltas = column(r, mut p, n)?
+    else
+        skip_column(r, mut p, n)?
+    mut nl0s := zeros
+    mut nlss := zeros
+    if need.bit_and(NEED_LINES) != 0
+        nl0s = column(r, mut p, n)?
+        nlss = column(r, mut p, n)?
+    else
+        skip_column(r, mut p, n)?
+        skip_column(r, mut p, n)?
     mut files := List[FileEnt]()
     mut off := 0
     mut mtime := 0
     mut di := 0
-    for i in 0..n
-        name := names[i]
+    mut i := 0
+    while i < n
+        name := if names[i] != "" then names[i] else "entry {i}"
         # Bit 2 of the kind byte: the file's bytes hold a NUL (files and duplicates only).
-        kind := kinds[i].bit_and(3)
+        kb := r[kp + i].to_int()
+        kind := kb.bit_and(3)
         size := sizes[i]
         mtime += unzz(mdeltas[i])
-        if kinds[i] > 7
-            or (kinds[i] > 3 and kind != 0 and kind != 3)
+        if kb > 7
+            or (kb > 3 and kind != 0 and kind != 3)
             or (kind != 0 and kind != 2 and size != 0)
             or size > total - off
             return Bad(why: "{name}: kind {kind} with {size} bytes at {off} of {total}")
@@ -562,7 +710,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
                 return Bad(why: "{name}: a duplicate of entry {j}, which holds no bytes of its own")
             o := files[j]
             files.push(FileEnt(
-                name: name,
+                name: names[i],
                 kind: 0,
                 size: o.size,
                 off: o.off,
@@ -573,9 +721,10 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
                 dup: j,
                 nul: o.nul,
             ))
+            i += 1
             continue
         files.push(FileEnt(
-            name: name,
+            name: names[i],
             kind: kind,
             size: size,
             off: off,
@@ -584,9 +733,10 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
             nl0: nl0s[i],
             nls: nlss[i],
             dup: -1,
-            nul: kinds[i].bit_and(4) != 0,
+            nul: kb.bit_and(4) != 0,
         ))
         off += size
+        i += 1
     if off != total
         return Bad(why: "files hold {off} bytes, the stream {total}")
     nblk := h.nblk
@@ -617,6 +767,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
     Archive(
         bsize: bsize,
         total: total,
+        plain: plain,
         files: files,
         offs: offs,
         clens: clens,
@@ -924,13 +1075,29 @@ fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
             self.flush(false)?
     nl
 
+## What `a`, `x` and `t` print: a line per file and a total (text), one summary object
+## (--json), or nothing on success (-q).
+SAY_TEXT := 0
+SAY_JSON := 1
+SAY_QUIET := 2
+
+## The summary `a`, `x` and `t` print with --json. `bytes_in` is what the command read
+## (the files for `a`, the archive for `x` and `t`), `bytes_out` what it wrote or checked.
+fn summary_json(archive str, entries int, bytes_in int, bytes_out int, blocks int, ms int) str
+    "\{\"ok\": true, \"archive\": {js(archive)}, \"entries\": {entries}, \"bytes_in\": {bytes_in}, \"bytes_out\": {bytes_out}, \"blocks\": {blocks}, \"ms\": {ms}}"
+
+fn archive_size(archive str) int ! fs.IoError
+    fs.metadata(archive)?.size
+
 fn cmd_add(
     archive str,
     paths List[str],
     bsize int,
     engine int,
     skip List[str],
+    say int,
 ) ! CloveError | fs.IoError
+    t0 := time.now_ms()
     items := collect(paths, skip)?
     tmp := "{archive}.tmp"
     fs.write_bytes(tmp, b"")?
@@ -989,7 +1156,8 @@ fn cmd_add(
             if f.dup < 0
                 groups.push(key, ents.len())
         if f.dup >= 0
-            print("{it.path}  {it.size}")
+            if say == SAY_TEXT
+                print("{it.path}  {it.size}")
         elif it.kind == 2
             f.nls = w.add(it.target.to_bytes(), 0)?
         elif it.kind == 0
@@ -1020,7 +1188,8 @@ fn cmd_add(
                 f.nls += w.add(piece, kind)?
                 done += piece.len()
             f.nul = w.nul
-            print("{it.path}  {it.size}")
+            if say == SAY_TEXT
+                print("{it.path}  {it.size}")
         ents.push(f)
     w.flush(true)?
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
@@ -1040,7 +1209,11 @@ fn cmd_add(
     if w.clens.len() > 1
         fs.append_bytes(archive, to_bytes(search.trailer(w.index, w.clens.len(), w.pos)))?
     fs.remove(tmp)?
-    print("{ents.len()} entries, {w.pos} -> {fs.metadata(archive)?.size} bytes")
+    out := fs.metadata(archive)?.size
+    if say == SAY_TEXT
+        print("{ents.len()} entries, {w.pos} -> {out} bytes")
+    elif say == SAY_JSON
+        print(summary_json(archive, ents.len(), w.pos, out, w.clens.len(), time.now_ms() - t0))
 
 ## Do the files `a` and `b`, both `size` bytes, hold the same bytes? `head` is the
 ## first min(size, bsize) bytes of `b`; the rest is compared a block at a time.
@@ -1127,7 +1300,8 @@ fn finish(a Archive, dir str, links List[int], targets List[List[u8]]) ! fs.IoEr
             if f.mtime != 0
                 fs.set_modified(dest, f.mtime)?
 
-fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
+fn cmd_extract(archive str, dir str, say int) ! CloveError | fs.IoError
+    t0 := time.now_ms()
     a := load_archive(archive)?
     for f in a.files
         if not safe(f.name)
@@ -1167,8 +1341,18 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
         lo = hi
     copy_dups(a, dir)?
     finish(a, dir, links, targets)?
-    for f in a.files
-        print("{f.name}")
+    if say == SAY_TEXT
+        for f in a.files
+            print("{f.name}")
+    elif say == SAY_JSON
+        print(summary_json(
+            archive,
+            a.files.len(),
+            archive_size(archive)?,
+            a.total,
+            a.offs.len(),
+            time.now_ms() - t0,
+        ))
 
 ## Writes each duplicate as a copy of its file, once every file is written.
 fn copy_dups(a Archive, dir str) ! fs.IoError
@@ -1202,10 +1386,10 @@ struct Sink
     parts List[str]
 
 fn Sink.put(mut self, s str)
-    if self.stream
-        io.write_bytes(s.to_bytes())
-    else
-        self.parts.push(s)
+    self.parts.push(s)
+    if self.stream and self.parts.len() >= 4096
+        io.write_bytes(self.parts.join("").to_bytes())
+        self.parts = List[str]()
 
 ## The text kept, or "" once the rest is written.
 fn Sink.done(mut self) str
@@ -1226,7 +1410,7 @@ fn list_json(archive str, a Archive, mut out Sink)
     for i in 0..a.files.len()
         f := a.files[i]
         c := packed_of(a, f)
-        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"modified_ms\": {f.mtime}}")
+        out.put("{if i > 0 then ", " else ""}\{\"name\": {jname(a, f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"modified_ms\": {f.mtime}}")
         size += f.size
         packed += c
     out.put("], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}}")
@@ -1234,31 +1418,56 @@ fn list_json(archive str, a Archive, mut out Sink)
 fn cmd_list(archive str, json bool) ! CloveError | fs.IoError
     if json
         mut out := Sink(stream: true, parts: [])
-        list_json(archive, load_archive(archive)?, mut out)
+        list_json(archive, load_some(archive, NEED_NAMES + NEED_TIMES)?, mut out)
         out.put("\n")
         out.done()
         return
-    a := load_archive(archive)?
+    a := load_some(archive, NEED_NAMES)?
     mut size := 0
     mut packed := 0
+    # Lines are joined and written a few thousand at a time; a width spec in an
+    # interpolation costs several times the padding made here.
+    pads := [" ".repeat(k) for k in 0..13]
+    mut lines := List[str]()
     for f in a.files
         c := packed_of(a, f)
-        print("{f.size:>12} {c:>12}  {f.name}{if f.kind == 1 then "/" else ""}")
+        lines.push("{pads[pad_of(f.size, 12)]}{f.size} {pads[pad_of(c, 12)]}{c}  {f.name}{if f.kind == 1 then "/" else ""}\n")
         size += f.size
         packed += c
+        if lines.len() == 4096
+            io.write_bytes(lines.join("").to_bytes())
+            lines = List[str]()
+    io.write_bytes(lines.join("").to_bytes())
     print("{size:>12} {packed:>12}  {a.files.len()} entries in {a.offs.len()} blocks")
 
-fn cmd_test(archive str, json bool) ! CloveError | fs.IoError
-    a := load_archive(archive)?
+## The spaces that right-align `v` (0 or more) in `width` columns.
+fn pad_of(v int, width int) int
+    mut d := 1
+    mut x := v
+    while x >= 10
+        x = x / 10
+        d += 1
+    (width - d).max(0)
+
+fn cmd_test(archive str, say int) ! CloveError | fs.IoError
+    t0 := time.now_ms()
+    a := load_some(archive, 0)?
     mut lo := 0
     while lo < a.offs.len()
         hi := (lo + decode_batch()).min(a.offs.len())
         batch_decode(archive, a, lo, hi, false)?
         lo = hi
-    if json
-        print("\{\"ok\": true, \"files\": {a.files.len()}, \"blocks\": {a.offs.len()}}")
-    else
+    if say == SAY_TEXT
         print("ok: {a.files.len()} entries, {a.offs.len()} blocks")
+    elif say == SAY_JSON
+        print(summary_json(
+            archive,
+            a.files.len(),
+            archive_size(archive)?,
+            a.total,
+            a.offs.len(),
+            time.now_ms() - t0,
+        ))
 
 fn find_file(a Archive, name str) int
     for i in 0..a.files.len()
@@ -1268,6 +1477,19 @@ fn find_file(a Archive, name str) int
 
 ## Bytes lo..hi of one file; only the blocks that cover them are decoded.
 fn read_part(archive str, a Archive, name str, lo int, hi int) bytes ! CloveError | fs.IoError
+    mut kept := Kept(first: 0, blocks: [])
+    read_kept(archive, a, name, lo, hi, mut kept)
+
+## `read_part`, using the blocks in `kept` when they cover a batch and keeping the last
+## batch it decodes there.
+fn read_kept(
+    archive str,
+    a Archive,
+    name str,
+    lo int,
+    hi int,
+    mut kept Kept,
+) bytes ! CloveError | fs.IoError
     found := find_file(a, name)
     if found < 0
         return Usage(text: "{name} is not in {archive}")
@@ -1284,10 +1506,11 @@ fn read_part(archive str, a Archive, name str, lo int, hi int) bytes ! CloveErro
     mut g0 := b0
     while g0 < b1
         g1 := (g0 + decode_batch()).min(b1)
-        out := batch_decode(archive, a, g0, g1, true)?
+        if g0 < kept.first or g1 > kept.first + kept.blocks.len()
+            kept = Kept(first: g0, blocks: batch_decode(archive, a, g0, g1, true)?.blocks)
         for i in g0..g1
             bs := i * a.bsize
-            blk := out.blocks[i - g0]
+            blk := kept.blocks[i - kept.first]
             plo := (f.off + lo - bs).max(0)
             phi := (f.off + end - bs).min(blk.len())
             pieces.push(if plo == 0 and phi == blk.len() then blk else blk[plo..phi])
@@ -1311,7 +1534,7 @@ fn join_bytes(pieces List[bytes]) bytes
     level[0]
 
 fn cmd_read(archive str, name str, lo int, hi int, out str) ! CloveError | fs.IoError
-    part := read_part(archive, load_archive(archive)?, name, lo, hi)?
+    part := read_part(archive, load_find(archive, 0, name)?, name, lo, hi)?
     if out == ""
         print(part.text())
     else
@@ -1408,6 +1631,16 @@ fn grep_batch(archive str, a Archive, gs List[int]) Decoded ! CloveError | fs.Io
 ## set of candidates does not read the archive between them.
 GREP_GAP := 262144
 
+## Where the files that start inside a buffer at stream offset `gbs` of `n` bytes start
+## in it (after its first byte): a line ends there, newline or not.
+fn starts_in(fstarts List[int], gbs int, n int) List[int]
+    mut out := List[int]()
+    mut k := lower_bound(fstarts, gbs + 1)
+    while k < fstarts.len() and fstarts[k] < gbs + n
+        out.push(fstarts[k] - gbs)
+        k += 1
+    out
+
 ## The first index in the ascending list `xs` whose value is at least `v`.
 fn lower_bound(xs List[int], v int) int
     mut lo := 0
@@ -1428,7 +1661,7 @@ fn run_grep(
     max int,
     only str,
 ) Found ! CloveError | fs.IoError
-    a := load_archive(archive)?
+    a := load_some(archive, NEED_NAMES + NEED_LINES)?
     if pat.to_bytes().len() == 0
         return Usage(text: "grep needs text to look for")
     if pat.to_bytes().len() > a.bsize
@@ -1465,7 +1698,10 @@ fn grep_in(
     mut fcands := List[List[int]]()
     mut copy := List[int]()
     mut tof := [-1 for _ in 0..a.files.len()]
+    # want: a candidate block of some file; nbr: the next block of a candidate, needed
+    # only if a match can cross into it
     mut want := [false for _ in 0..nblk]
+    mut nbr := [false for _ in 0..nblk]
     for fi in 0..a.files.len()
         f := a.files[fi]
         if (only != "" and f.name != only) or f.kind != 0 or f.size == 0
@@ -1478,18 +1714,22 @@ fn grep_in(
             continue
         first := first_block(f, a.bsize)
         nb := end_block(f, a.bsize) - first
-        cands := if ix.ok then search.candidates(
+        # 2 * j, plus 1 when a match can cross into the file's next block
+        sp := if ix.ok then search.spans(
             ix,
             tl.b,
             first,
             nb,
             pb,
             binary,
-        ) else [j for j in 0..nb]
-        for j in cands
+        ) else [2 * j + 1 for j in 0..nb]
+        mut cands := List[int]()
+        for c in sp
+            j := c.shr(1)
+            cands.push(j)
             want[first + j] = true
-            if j + 1 < nb
-                want[first + j + 1] = true
+            if c.bit_and(1) == 1 and j + 1 < nb
+                nbr[first + j + 1] = true
         tof[fi] = fidx.len()
         fidx.push(fi)
         fcands.push(cands)
@@ -1513,11 +1753,11 @@ fn grep_in(
         if f.dup < 0
             fstarts.push(f.off)
     # where each searched file's hits start and end in r.hits
-    mut hs := List[int]()
-    mut he := List[int]()
+    mut hfrom := List[int]()
+    mut hto := List[int]()
     for t in 0..fidx.len()
-        hs.push(r.hits.len())
-        he.push(r.hits.len())
+        hfrom.push(r.hits.len())
+        hto.push(r.hits.len())
         f := a.files[fidx[t]]
         first := first_block(f, a.bsize)
         nb := end_block(f, a.bsize) - first
@@ -1535,13 +1775,13 @@ fn grep_in(
                 pre[j] -= f.nl0
         if copy[t] >= 0
             src := copy[t]
-            for q in hs[src]..he[src]
+            for q in hfrom[src]..hto[src]
                 if r.hits.len() >= max
                     r.truncated = true
                     break
                 h := r.hits[q]
                 r.hits.push(Hit(file: f.name, line: h.line, offset: h.offset, text: h.text))
-            he[t] = r.hits.len()
+            hto[t] = r.hits.len()
             if r.truncated
                 break
             continue
@@ -1555,34 +1795,67 @@ fn grep_in(
                 hits[dropped] = List[int]()
                 dropped += 1
             if not scanned[g]
-                # g, and g + 1 when it is wanted, must be decoded
-                top := if g + 1 < nblk and want[g + 1] then g + 1 else g
-                while not have[top]
-                    mut gs := [need[ni]]
-                    ni += 1
-                    while ni < need.len() and gs.len() < decode_batch()
-                        prev := gs[gs.len() - 1]
-                        if a.offs[need[ni]] - (a.offs[prev] + a.clens[prev]) > GREP_GAP
-                            break
-                        gs.push(need[ni])
+                # g must be decoded, and g + 1 when it is a candidate itself (then it is
+                # joined before the scan). When it is only the next block of a candidate,
+                # it is decoded alone after the scan of g, and only if a match can cross
+                # into it or the last hit's line runs on into it.
+                mut top := g
+                mut step := 0
+                while step < 2
+                    h := if step == 0 then g else top
+                    if not have[h] and not want[h]
+                        got := grep_batch(archive, a, [h])?
+                        r.decoded += 1
+                        blk[h] = got.blocks[0]
+                        have[h] = true
+                    while not have[h]
+                        mut gs := [need[ni]]
                         ni += 1
-                    got := grep_batch(archive, a, gs)?
-                    r.decoded += gs.len()
-                    for q in 0..gs.len()
-                        blk[gs[q]] = got.blocks[q]
-                        have[gs[q]] = true
-                for h in g..top + 1
-                    if blk[h].len() != raw_len(a.total, a.bsize, h)
-                        return Bad(why: "{f.name}: block {h - first} is damaged")
+                        while ni < need.len() and gs.len() < decode_batch()
+                            prev := gs[gs.len() - 1]
+                            if a.offs[need[ni]] - (a.offs[prev] + a.clens[prev]) > GREP_GAP
+                                break
+                            gs.push(need[ni])
+                            ni += 1
+                        got := grep_batch(archive, a, gs)?
+                        r.decoded += gs.len()
+                        for q in 0..gs.len()
+                            blk[gs[q]] = got.blocks[q]
+                            have[gs[q]] = true
+                    for k in g..h + 1
+                        if blk[k].len() != raw_len(a.total, a.bsize, k)
+                            return Bad(why: "{f.name}: block {k - first} is damaged")
+                    own := blk[g]
+                    gbs := g * a.bsize
+                    if step == 0
+                        if g + 1 < nblk and want[g + 1]
+                            top = g + 1
+                        else
+                            hits[g] = search.scan(
+                                own,
+                                own.len(),
+                                pb,
+                                fold,
+                                starts_in(fstarts, gbs, own.len()),
+                            )
+                            hs := hits[g]
+                            if g + 1 < nblk
+                                and nbr[g + 1]
+                                and (search.may_cross(own, pb, fold) or (hs.len() > 0 and search.line_end(own, hs[hs.len() - 1]) == own.len()))
+                                top = g + 1
+                            else
+                                step = 2
+                    step += 1
                 own := blk[g]
                 buf := if top > g then own + blk[top] else own
-                gbs := g * a.bsize
-                mut starts := List[int]()
-                mut fs0 := lower_bound(fstarts, gbs + 1)
-                while fs0 < fstarts.len() and fstarts[fs0] < gbs + buf.len()
-                    starts.push(fstarts[fs0] - gbs)
-                    fs0 += 1
-                hits[g] = search.scan(buf, own.len(), pb, fold, starts)
+                if top > g
+                    hits[g] = search.scan(
+                        buf,
+                        own.len(),
+                        pb,
+                        fold,
+                        starts_in(fstarts, g * a.bsize, buf.len()),
+                    )
                 cat[g] = buf
                 scanned[g] = true
             buf := cat[g]
@@ -1621,7 +1894,7 @@ fn grep_in(
                 running += search.newlines(buf, flo, fend.min(own_len))
             if r.truncated
                 break
-        he[t] = r.hits.len()
+        hto[t] = r.hits.len()
         if r.truncated
             break
     r
@@ -1680,7 +1953,7 @@ fn describe_json(archive str, a Archive, ix search.Index, mut out Sink)
         c := packed_of(a, f)
         size += f.size
         packed += c
-        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"nul\": {f.nul}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
+        out.put("{if i > 0 then ", " else ""}\{\"name\": {jname(a, f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"nul\": {f.nul}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
     mut index_bytes := 0
     if ix.ok
         for k in ix.ks
@@ -1689,7 +1962,7 @@ fn describe_json(archive str, a Archive, ix search.Index, mut out Sink)
     out.put("], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}, \"index\": \{\"trigram\": {ix.ok}, \"bytes\": {index_bytes}}}")
 
 fn cmd_describe(archive str, json bool) ! CloveError | fs.IoError
-    a := load_archive(archive)?
+    a := load_some(archive, NEED_NAMES + NEED_TIMES + NEED_LINES)?
     ix := load_tail(archive, a)?.ix
     if json
         mut out := Sink(stream: true, parts: [])
@@ -1753,6 +2026,14 @@ struct Cached
     mtime int
     a Archive
     tl Tail
+    kept Kept
+    memo_name str
+    memo str
+
+## The blocks a read decoded last (`blocks[0]` is block `first`), kept for the next read.
+struct Kept
+    first int
+    blocks List[bytes]
 
 fn no_cache() Cached
     Cached(
@@ -1760,8 +2041,20 @@ fn no_cache() Cached
         path: "",
         size: 0,
         mtime: 0,
-        a: Archive(bsize: 0, total: 0, files: [], offs: [], clens: [], crcs: [], engines: []),
+        a: Archive(
+            bsize: 0,
+            total: 0,
+            plain: false,
+            files: [],
+            offs: [],
+            clens: [],
+            crcs: [],
+            engines: [],
+        ),
         tl: Tail(ix: search.Index(ok: false, nl: [], text: [], ks: [], offs: []), b: b""),
+        kept: Kept(first: 0, blocks: []),
+        memo_name: "",
+        memo: "",
     )
 
 ## The parsed archive and trailer of `archive`, from the cache when the file has not changed.
@@ -1776,8 +2069,21 @@ fn cached(mut c Cached, archive str) ! CloveError | fs.IoError
     c = no_cache()
     a := load_archive(archive)?
     tl := load_tail(archive, a)?
-    c = Cached(ok: true, path: archive, size: m.size, mtime: m.modified_ms, a: a, tl: tl)
+    c = Cached(
+        ok: true,
+        path: archive,
+        size: m.size,
+        mtime: m.modified_ms,
+        a: a,
+        tl: tl,
+        kept: Kept(first: 0, blocks: []),
+        memo_name: "",
+        memo: "",
+    )
 
+## A tool's result as a JSON string literal. `clove_list` and `clove_describe` give the same
+## text while the archive is unchanged, so the last one is kept; `clove_read` keeps the
+## blocks it decoded, so reading the files of one block decodes it once.
 fn call_tool(name str, args Json, mut c Cached) str ! CloveError | fs.IoError
     archive := args.text("archive", "")
     if archive == ""
@@ -1788,27 +2094,34 @@ fn call_tool(name str, args Json, mut c Cached) str ! CloveError | fs.IoError
         and name != "clove_grep"
         return Usage(text: "unknown tool {name}")
     cached(mut c, archive)?
+    if c.memo_name == name
+        return c.memo
     match name
         "clove_list" =>
             mut out := Sink(stream: false, parts: [])
             list_json(archive, c.a, mut out)
-            out.done()
+            c.memo = js(out.done())
+            c.memo_name = name
+            c.memo
         "clove_describe" =>
             mut out := Sink(stream: false, parts: [])
             describe_json(archive, c.a, c.tl.ix, mut out)
-            out.done()
+            c.memo = js(out.done())
+            c.memo_name = name
+            c.memo
         "clove_read" =>
             lo := (args.get("start")?.as_num() else 0.0).to_int()
             hi := (args.get("end")?.as_num() else -1.0).to_int()
             file := args.text("file", "")
-            part := read_part(
+            part := read_kept(
                 archive,
                 c.a,
                 file,
                 lo,
                 if hi < 0 then lo + SERVE_CAP else hi.min(lo + SERVE_CAP),
+                mut c.kept,
             )?
-            part.text()
+            js(part.text())
         "clove_grep" =>
             pat := args.text("pattern", "")
             max := (args.get("max")?.as_num() else 200.0).to_int()
@@ -1822,7 +2135,7 @@ fn call_tool(name str, args Json, mut c Cached) str ! CloveError | fs.IoError
                 max,
                 args.text("file", ""),
             )?
-            grep_json(r, archive, pat)
+            js(grep_json(r, archive, pat))
         _ => return Usage(text: "unknown tool {name}")
 
 fn reply(id str, body str)
@@ -1861,7 +2174,7 @@ fn cmd_serve()
                     continue
                 reply(
                     id,
-                    "\"result\": \{\"content\": [\{\"type\": \"text\", \"text\": {js(out)}}], \"isError\": false}",
+                    "\"result\": \{\"content\": [\{\"type\": \"text\", \"text\": {out}}], \"isError\": false}",
                 )
             "ping" => reply(id, "\"result\": \{}")
             _ => reply(id, "\"error\": \{\"code\": -32601, \"message\": \"method not found\"}")
@@ -1877,8 +2190,8 @@ fn cmd_serve()
 ## blocks still whole are those that end within the file, and a batch written but not cut is
 ## written again with the same bytes. Link targets are kept in `ARCHIVE.clove-links` (synced
 ## before the cut that drops their bytes) until the links are made at the end.
-fn cmd_extract_in_place(archive str, dir str) ! CloveError | fs.IoError
-    inplace_run(archive, dir, 0, -1)?
+fn cmd_extract_in_place(archive str, dir str, say int) ! CloveError | fs.IoError
+    inplace_run(archive, dir, 0, -1, say)?
 
 ## What a reader adds to "the archive ends inside block N" when the archive ends exactly at a
 ## block's start, as one cut by a stopped `x --in-place` does.
@@ -1906,7 +2219,8 @@ fn inplace_links_head(archive str, a Archive) bytes ! fs.IoError
 ## Runs the in-place extract, `per` blocks per batch (0: decode_batch()); with `stop` 0 or
 ## more it returns after that many batches (tests use it for a stopped run). True when the
 ## archive is fully extracted and removed.
-fn inplace_run(archive str, dir str, per int, stop int) bool ! CloveError | fs.IoError
+fn inplace_run(archive str, dir str, per int, stop int, say int) bool ! CloveError | fs.IoError
+    t0 := time.now_ms()
     a := load_archive(archive)?
     nb := a.offs.len()
     have := fs.metadata(archive)?.size
@@ -1971,11 +2285,15 @@ fn inplace_run(archive str, dir str, per int, stop int) bool ! CloveError | fs.I
     fs.remove(archive)?
     if fs.exists(side)
         fs.remove(side)?
-    for f in a.files
-        print("{f.name}")
-    if done < nb
-        io.eprint("clove: {archive}: finished a stopped in-place extract ({done} of {nb} blocks were left)")
-    io.eprint("clove: extracted in place; spare space needed: {spare} bytes (one batch of raw blocks)")
+    if say == SAY_TEXT
+        for f in a.files
+            print("{f.name}")
+    elif say == SAY_JSON
+        print(summary_json(archive, a.files.len(), have, a.total, nb, time.now_ms() - t0))
+    if say != SAY_QUIET
+        if done < nb
+            io.eprint("clove: {archive}: finished a stopped in-place extract ({done} of {nb} blocks were left)")
+        io.eprint("clove: extracted in place; spare space needed: {spare} bytes (one batch of raw blocks)")
     true
 
 ## Checks every name, makes each directory once and the empty files (writing an empty file
@@ -2144,6 +2462,7 @@ struct Opts
     words List[str]
     threads int
     in_place bool
+    quiet bool
 
 fn parse(args List[str]) Opts ! CloveError
     mut o := Opts(
@@ -2161,6 +2480,7 @@ fn parse(args List[str]) Opts ! CloveError
         words: [],
         threads: 0,
         in_place: false,
+        quiet: false,
     )
     mut i := 0
     while i < args.len()
@@ -2193,6 +2513,9 @@ fn parse(args List[str]) Opts ! CloveError
             i += 1
         elif a == "--in-place"
             o.in_place = true
+            i += 1
+        elif a == "-q"
+            o.quiet = true
             i += 1
         elif a == "-x"
             if word == ""
@@ -2252,22 +2575,23 @@ fn main() !
     if o.threads > 0
         task.set_threads(o.threads)
     w := o.words
+    say := if o.quiet then SAY_QUIET else if o.json then SAY_JSON else SAY_TEXT
     match args[0]
         "a" =>
             require(w, 2, "a needs ARCHIVE and PATH...")?
-            cmd_add(w[0], w[1..], o.bsize, o.engine, o.skip)?
+            cmd_add(w[0], w[1..], o.bsize, o.engine, o.skip, say)?
         "x" =>
             require(w, 1, "x needs ARCHIVE")?
             if o.in_place
-                cmd_extract_in_place(w[0], if w.len() > 1 then w[1] else ".")?
+                cmd_extract_in_place(w[0], if w.len() > 1 then w[1] else ".", say)?
             else
-                cmd_extract(w[0], if w.len() > 1 then w[1] else ".")?
+                cmd_extract(w[0], if w.len() > 1 then w[1] else ".", say)?
         "l" =>
             require(w, 1, "l needs ARCHIVE")?
             cmd_list(w[0], o.json)?
         "t" =>
             require(w, 1, "t needs ARCHIVE")?
-            cmd_test(w[0], o.json)?
+            cmd_test(w[0], say)?
         "read" =>
             require(w, 2, "read needs ARCHIVE and FILE")?
             cmd_read(w[0], w[1], o.lo, o.hi, o.out)?
@@ -2280,10 +2604,10 @@ fn main() !
         "c" =>
             require(w, 1, "c needs FILE")?
             out := if w.len() > 1 then w[1] else "{w[0]}.clove"
-            cmd_add(out, [w[0]], o.bsize, o.engine, o.skip)?
+            cmd_add(out, [w[0]], o.bsize, o.engine, o.skip, say)?
         "d" =>
             require(w, 1, "d needs FILE.clove")?
-            cmd_extract(w[0], if w.len() > 1 then w[1] else ".")?
+            cmd_extract(w[0], if w.len() > 1 then w[1] else ".", say)?
         "serve" => cmd_serve()
         "bench" =>
             require(w, 1, "bench needs FILE")?
@@ -2319,9 +2643,9 @@ fn same_file(a str, b str) bool ! fs.IoError
         root := "{TEST_DIR}/rt{engine}"
         make_tree("{root}/in")?
         arc := "{root}/t.clove"
-        cmd_add(arc, ["{root}/in"], 4096, engine, [])?
-        cmd_test(arc, false)?
-        cmd_extract(arc, "{root}/out")?
+        cmd_add(arc, ["{root}/in"], 4096, engine, [], SAY_QUIET)?
+        cmd_test(arc, SAY_QUIET)?
+        cmd_extract(arc, "{root}/out", SAY_QUIET)?
         for f in ["empty.txt", "src/one.txt", "src/deep/big.bin", "src/deep/er/exact.bin"]
             assert(same_file("{root}/in/{f}", "{root}/out/{root}/in/{f}")?)
         assert(fs.metadata("{root}/out/{root}/in/emptydir")?.is_dir)
@@ -2341,7 +2665,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     root := "{TEST_DIR}/excl"
     make_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, ["*.bin"])?
+    cmd_add(arc, ["{root}/in"], 4096, 4, ["*.bin"], SAY_QUIET)?
     a := load_archive(arc)?
     for f in a.files
         assert(not f.name.ends_with(".bin"))
@@ -2357,7 +2681,7 @@ fn same_file(a str, b str) bool ! fs.IoError
             text = "{text}file {k} line {l} {if l == k then "needle" else "hay"}\n"
         fs.write_text("{root}/in/f{k:0>2}.txt", text)?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 2, [])?
+    cmd_add(arc, ["{root}/in"], 4096, 2, [], SAY_QUIET)?
     a := load_archive(arc)?
     assert(a.offs.len() < 20)
     r := run_grep(arc, "needle", false, false, 100, "")?
@@ -2368,7 +2692,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         k := h.file.slice(h.file.len() - 6, h.file.len() - 4).to_int() else 99
         assert_eq(h.line, k + 1)
         assert(h.text.contains("file {k} line {k} needle"))
-    cmd_extract(arc, "{root}/out")?
+    cmd_extract(arc, "{root}/out", SAY_QUIET)?
     for k in 0..20
         assert(same_file("{root}/in/f{k:0>2}.txt", "{root}/out/{root}/in/f{k:0>2}.txt")?)
     one := read_part(arc, load_archive(arc)?, "{root}/in/f07.txt", 7, 20)?
@@ -2382,7 +2706,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     fs.write_text("{root}/in/a.txt", "x needle")?
     fs.write_text("{root}/in/b.txt", "needle one\nneedle two\n")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
+    cmd_add(arc, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
     r := run_grep(arc, "needle", false, false, 100, "")?
     assert_eq(r.hits.len(), 3)
     assert(r.hits[0].file.ends_with("a.txt"))
@@ -2391,11 +2715,35 @@ fn same_file(a str, b str) bool ! fs.IoError
     assert_eq(r.hits[1].text, "needle one")
     assert_eq(r.hits[2].line, 2)
 
+## With filters on every text block, text that is nowhere decodes no block; a match that
+## crosses into a binary block (which has no filter) is still found.
+@needs(fs) @test fn absent_text_decodes_no_block()
+    root := "{TEST_DIR}/absent"
+    fs.make_dir("{root}/in")?
+    mut lines := List[str]()
+    for i in 0..12000
+        lines.push("row {i} alpha beta gamma delta\n")
+    fs.write_text("{root}/in/a.txt", lines.join("").slice(0, 80 * 4096))?
+    mut raw := [120.to_u8() for _ in 0..4093]
+    raw.extend(b"qneedleq".to_list())
+    raw.extend([0.to_u8() for _ in 0..5000])
+    fs.write_bytes("{root}/in/b.bin", bytes.from_list(raw))?
+    arc := "{root}/t.clove"
+    cmd_add(arc, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
+    absent := run_grep(arc, "zqxjvkwq", false, false, 100, "")?
+    assert(absent.indexed)
+    assert_eq(absent.hits.len(), 0)
+    assert_eq(absent.decoded, 0)
+    r := run_grep(arc, "needle", false, false, 100, "")?
+    assert_eq(r.hits.len(), 1)
+    assert(r.hits[0].file.ends_with("b.bin"))
+    assert_eq(r.hits[0].offset, 4094)
+
 @needs(fs) @test fn range_reads_at_block_boundaries()
     root := "{TEST_DIR}/range"
     make_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in/src/deep/big.bin"], 4096, 2, [])?
+    cmd_add(arc, ["{root}/in/src/deep/big.bin"], 4096, 2, [], SAY_QUIET)?
     whole := fs.read_bytes("{root}/in/src/deep/big.bin")?
     name := "{root}/in/src/deep/big.bin"
     los := [0, 4095, 4096, 8191, 69999, 0, 100]
@@ -2409,7 +2757,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     root := "{TEST_DIR}/bad"
     make_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in/src"], 4096, 2, [])?
+    cmd_add(arc, ["{root}/in/src"], 4096, 2, [], SAY_QUIET)?
     good := fs.read_bytes(arc)?
     a0 := parse_archive(good, "good")?
     last := a0.offs.len() - 1
@@ -2423,7 +2771,7 @@ fn same_file(a str, b str) bool ! fs.IoError
             assert_eq(cut.files.len(), -1)
     for n in [index_end0, data_end / 2, data_end - 1]
         fs.write_bytes("{root}/cut.clove", good[0..n])?
-        cmd_test("{root}/cut.clove", false) else continue
+        cmd_test("{root}/cut.clove", SAY_QUIET) else continue
         assert(false)
     # Flipping any index byte gives an error or a CRC failure, never a trap; the index
     # here is packed, so that covers flips inside the packed body.
@@ -2436,7 +2784,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         xs[pos] = (xs[pos].to_int().bit_xor(255)).to_u8()
         bad := bytes.from_list(xs)
         fs.write_bytes("{root}/flip.clove", bad)?
-        cmd_test("{root}/flip.clove", false) else continue
+        cmd_test("{root}/flip.clove", SAY_QUIET) else continue
         flips += 1
     assert(flips < index_end)
 
@@ -2525,8 +2873,8 @@ fn same_file(a str, b str) bool ! fs.IoError
     fs.symlink("one.txt", "{root}/in/src/link") else err
         linked = false
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
-    cmd_extract(arc, "{root}/out")?
+    cmd_add(arc, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
+    cmd_extract(arc, "{root}/out", SAY_QUIET)?
     o := "{root}/out/{root}/in"
     assert_eq(fs.metadata("{o}/src/tool.sh")?.modified_ms, 1600000000000)
     assert_eq(fs.metadata("{o}/src/one.txt")?.modified_ms, 1500000000000)
@@ -2589,10 +2937,10 @@ fn same_file(a str, b str) bool ! fs.IoError
     fs.write_bytes("{root}/prog", bytes.from_list(prog))?
     for engine in [4, 2, 1]
         arc := "{root}/p{engine}.clove"
-        cmd_add(arc, ["{root}/prog"], 4096, engine, [])?
+        cmd_add(arc, ["{root}/prog"], 4096, engine, [], SAY_QUIET)?
         a := parse_archive(fs.read_bytes(arc)?, arc)?
         assert_eq(a.engines[0].shr(4).bit_and(3), 1)
-        cmd_extract(arc, "{root}/out{engine}")?
+        cmd_extract(arc, "{root}/out{engine}", SAY_QUIET)?
         assert(same_file("{root}/prog", "{root}/out{engine}/{root}/prog")?)
 
 ## A file whose bytes equal an earlier file's is stored once: it adds nothing to the stream,
@@ -2614,7 +2962,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     near[9000] = (near[9000].to_int().bit_xor(1)).to_u8()
     fs.write_bytes("{root}/in/b/near.bin", bytes.from_list(near))?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
+    cmd_add(arc, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
     a := load_archive(arc)?
     mut dups := 0
     for f in a.files
@@ -2630,8 +2978,8 @@ fn same_file(a str, b str) bool ! fs.IoError
             assert(not f.nul)
     assert_eq(dups, 2)
     assert_eq(a.total, text.to_bytes().len() * 2 - 1 + 20000)
-    cmd_test(arc, false)?
-    cmd_extract(arc, "{root}/out")?
+    cmd_test(arc, SAY_QUIET)?
+    cmd_extract(arc, "{root}/out", SAY_QUIET)?
     for f in [
         "a/x.txt",
         "b/x.txt",
@@ -2645,7 +2993,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         assert(same_file("{root}/in/{f}", "{root}/out/{root}/in/{f}")?)
     # In place too: a duplicate is copied once its file is whole.
     fs.write_bytes("{root}/ip.clove", fs.read_bytes(arc)?)?
-    cmd_extract_in_place("{root}/ip.clove", "{root}/ip")?
+    cmd_extract_in_place("{root}/ip.clove", "{root}/ip", SAY_QUIET)?
     for f in ["a/x.txt", "b/x.txt", "a/big.bin", "b/big.bin", "b/near.bin"]
         assert(same_file("{root}/in/{f}", "{root}/ip/{root}/in/{f}")?)
     part := read_part(arc, a, "{root}/in/b/big.bin", 4000, 9000)?
@@ -2668,8 +3016,8 @@ fn same_file(a str, b str) bool ! fs.IoError
     fs.make_dir("{root}/copy/a")?
     for f in ["x.txt", "e0", "big.bin"]
         fs.write_bytes("{root}/copy/a/{f}", fs.read_bytes("{root}/in/a/{f}")?)?
-    cmd_add("{root}/one.clove", ["{root}/in/a"], 4096, 4, [])?
-    cmd_add("{root}/two.clove", ["{root}/in/a", "{root}/copy/a"], 4096, 4, [])?
+    cmd_add("{root}/one.clove", ["{root}/in/a"], 4096, 4, [], SAY_QUIET)?
+    cmd_add("{root}/two.clove", ["{root}/in/a", "{root}/copy/a"], 4096, 4, [], SAY_QUIET)?
     one := fs.metadata("{root}/one.clove")?.size
     two := fs.metadata("{root}/two.clove")?.size
     assert(two * 100 < one * 101 + 100 * 60)
@@ -2775,10 +3123,10 @@ fn inplace_same(a str, b str, linked bool) ! fs.IoError
     root := "{TEST_DIR}/inplace"
     linked := inplace_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
-    cmd_extract(arc, "{root}/plain")?
+    cmd_add(arc, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
+    cmd_extract(arc, "{root}/plain", SAY_QUIET)?
     assert(load_archive(arc)?.offs.len() > 12)
-    assert(inplace_run(arc, "{root}/out", 4, -1)?)
+    assert(inplace_run(arc, "{root}/out", 4, -1, SAY_QUIET)?)
     assert(not fs.exists(arc))
     assert(not fs.exists(inplace_links_path(arc)))
     inplace_same("{root}/plain/{root}/in", "{root}/out/{root}/in", linked)?
@@ -2789,31 +3137,31 @@ fn inplace_same(a str, b str, linked bool) ! fs.IoError
     root := "{TEST_DIR}/inplace2"
     linked := inplace_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
-    cmd_extract(arc, "{root}/plain")?
+    cmd_add(arc, ["{root}/in"], 4096, 4, [], SAY_QUIET)?
+    cmd_extract(arc, "{root}/plain", SAY_QUIET)?
     whole := fs.read_bytes(arc)?
     a := load_archive(arc)?
     nb := a.offs.len()
-    assert(not inplace_run(arc, "{root}/out", 4, 2)?)
+    assert(not inplace_run(arc, "{root}/out", 4, 2, SAY_QUIET)?)
     assert_eq(fs.metadata(arc)?.size, a.offs[nb - 8])
     mut refused := false
-    cmd_test(arc, false) else err
+    cmd_test(arc, SAY_QUIET) else err
         refused = true
     assert(refused)
-    assert(inplace_run(arc, "{root}/out", 4, -1)?)
+    assert(inplace_run(arc, "{root}/out", 4, -1, SAY_QUIET)?)
     inplace_same("{root}/plain/{root}/in", "{root}/out/{root}/in", linked)?
     # Stopped after writing a batch but before its cut: the archive still whole.
     fs.write_bytes(arc, whole)?
-    assert(not inplace_run(arc, "{root}/out2", 3, 1)?)
+    assert(not inplace_run(arc, "{root}/out2", 3, 1, SAY_QUIET)?)
     fs.write_bytes(arc, whole)?
-    assert(not inplace_run(arc, "{root}/out2", 5, 3)?)
+    assert(not inplace_run(arc, "{root}/out2", 5, 3, SAY_QUIET)?)
     fs.write_bytes(arc, whole[0..a.offs[nb - 5]])?
-    assert(inplace_run(arc, "{root}/out2", 0, -1)?)
+    assert(inplace_run(arc, "{root}/out2", 0, -1, SAY_QUIET)?)
     inplace_same("{root}/plain/{root}/in", "{root}/out2/{root}/in", linked)?
     # A cut archive with a damaged length is refused, not extracted.
     fs.write_bytes(arc, whole[0..a.offs[nb - 5] - 1])?
     mut bad := false
-    _ := inplace_run(arc, "{root}/out3", 0, -1) else err
+    _ := inplace_run(arc, "{root}/out3", 0, -1, SAY_QUIET) else err
         bad = true
         false
     assert(bad)
@@ -2834,8 +3182,8 @@ fn inplace_same(a str, b str, linked bool) ! fs.IoError
     fs.write_bytes("{root}/img", bytes.from_list(px))?
     for engine in [4, 3, 2, 1]
         arc := "{root}/d{engine}.clove"
-        cmd_add(arc, ["{root}/img"], 16384, engine, [])?
+        cmd_add(arc, ["{root}/img"], 16384, engine, [], SAY_QUIET)?
         a := parse_archive(fs.read_bytes(arc)?, arc)?
         assert_eq(a.engines[0].shr(4).bit_and(3), 3)
-        cmd_extract(arc, "{root}/out{engine}")?
+        cmd_extract(arc, "{root}/out{engine}", SAY_QUIET)?
         assert(same_file("{root}/img", "{root}/out{engine}/{root}/img")?)
