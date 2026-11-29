@@ -377,7 +377,7 @@ fn match_len(d List[u8], a int, b int, limit int) int
 ## it beat the best so far, so most cost one compare.
 ## A match one byte shorter at under 1/128 of the distance replaces the longest
 ## (LZMA's fast-mode rule): its distance costs about 7 bits less.
-fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, minl int) int
+fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, minl int, lw int) int
     limit := MAXLEN.min(n - pos)
     if pos + MINLEN > n or limit < minl
         return 0
@@ -396,7 +396,7 @@ fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, m
             if l > best
                 best = l
                 bd = pos.wrapping_sub(c).wrapping_sub(1)
-                g := l * LW - bits_of(bd + 1)
+                g := l * lw - bits_of(bd + 1)
                 if g >= bg
                     bg = g
                     gl = l
@@ -457,6 +457,7 @@ fn best_at(
     pos int,
     n int,
     depth int,
+    lw int,
     thr int,
 ) int
     limit := MAXLEN.min(n - pos)
@@ -466,17 +467,19 @@ fn best_at(
     if rp > 0
         rl := rp.shr(2)
         ri := rp.bit_and(3)
-        rg := rl * LW - (if ri == 0 then 0 else 1)
+        rg := rl * lw - (if ri == 0 then 0 else 1)
         if rg > g
             g = rg
             out = ri.shl(9) + rl
-    # a match of length l gains at most LW * l - 1 + REPB
-    minl := MINLEN.max((g + 1 - REPB) / LW + 1)
-    t := find(d, prev, head, pos, n, depth, minl)
+    # a match pays lw / 2 more than a repeat for its distance code, so it gains at
+    # most lw * l - 1 - lw / 2
+    repb := lw.shr(1)
+    minl := MINLEN.max((g + 1 + repb) / lw + 1)
+    t := find(d, prev, head, pos, n, depth, minl, lw)
     ml := t.bit_and(511)
     if ml >= MINLEN
         md := t.shr(9)
-        mg := ml * LW - bits_of(md + 1) + REPB
+        mg := ml * lw - bits_of(md + 1) - repb
         if mg > g
             g = mg
             out = (md + 4).shl(9) + ml
@@ -484,10 +487,35 @@ fn best_at(
         return -1
     (g + 512).shl(40) + out
 
-LW := 4
-REPB := -2
 LAZY_NICE := 32
-LAZYB := 3
+
+## Order-0 entropy of `d` in 1/16 bit per byte, from a byte histogram, with log2 to
+## 1/16 by the top five bits (LOG16).
+fn entropy16(d List[u8]) int
+    n := d.len()
+    if n == 0
+        return 128
+    mut h := [0 for _ in 0..256]
+    mut i := 0
+    while i < n
+        b := d[i].to_int()
+        h[b] = h[b] + 1
+        i = i.wrapping_add(1)
+    mut sum := 0
+    mut k := 0
+    while k < 256
+        c := h[k]
+        if c > 0
+            sum += c * (log16(n) - log16(c))
+        k += 1
+    sum / n
+
+fn log16(x int) int
+    b := bits_of(x)
+    m := if b >= 5 then x.shr(b - 5) else x.shl(5 - b)
+    16 * (b - 1) + LOG16[m - 16]
+
+LOG16 := [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]
 
 ## Levels 1 to 6: chain depth (candidates per search) and lazy steps (positions
 ## after a match's start tried for a better one, each searched at a quarter of
@@ -522,8 +550,14 @@ pub fn compress(d List[u8], level int) List[u8]
     if level >= 9
         return compress_opt(d, 32, 8)
     n := d.len()
-    depth := depth_of(level)
     lazy := lazy_of(level)
+    # Low-entropy blocks (delta-filtered pixels and samples, under 3 bits a byte) are
+    # mostly short matches: there a longer search and a gain that weighs length over
+    # distance pack smaller; text and code, at 4 to 6 bits, gain from the opposite.
+    low := entropy16(d) < 48
+    depth := if low then depth_of(level) * 13 / 8 else depth_of(level)
+    lw := if low then 8 else 4
+    lazyb := lw * 3 / 4
     pdepth := depth.shr(2).max(1)
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
     mut head := [(0).to_u32() for _ in 0..HSIZE]
@@ -540,7 +574,7 @@ pub fn compress(d List[u8], level int) List[u8]
         mut t := -1
         # after a long run of literals, search every 2nd and then every 4th position
         if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
-            t = best_at(d, prev, head, reps, pos, n, depth, -1000)
+            t = best_at(d, prev, head, reps, pos, n, depth, lw, -1000)
         if t < 0
             mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
             code := if mb == d[pos].to_int() then -2 else -1
@@ -565,7 +599,7 @@ pub fn compress(d List[u8], level int) List[u8]
             while nxt < p
                 ins(mut head, mut prev, d, nxt, n)
                 nxt = nxt.wrapping_add(1)
-            t2 := best_at(d, prev, head, reps, p, n, pdepth, t.shr(40) - 512 + step * LAZYB)
+            t2 := best_at(d, prev, head, reps, p, n, pdepth, lw, t.shr(40) - 512 + step * lazyb)
             if t2 >= 0
                 t = t2
                 start = p
