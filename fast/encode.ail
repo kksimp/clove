@@ -142,45 +142,71 @@ fn put_counts(mut hw Bits, cnt List[int])
 ## The block for a parse: header, tANS state stream, extra-bits stream (layout in fast.ail).
 fn encode(tk Toks) List[u8]
     toks := tk.toks
-    dists := tk.dists
     k := toks.len()
     # `flit` sits between the table calls so they don't fork (conc.par.15): this runs
     # inside the block-level par for, and a nested fork parks a pool worker.
     lt := len_table()
     # pass 1: symbols, frequencies and the forward extra-bits stream. ps[i] is the
-    # literal/length symbol, plus (slot + 1) * 512 for a match.
+    # literal/length symbol, plus (slot + 1) * 512 for a match: under 46 * 512, so a u16.
     mut flit := [0 for _ in 0..NLIT]
     dt := enc_dist_table(tk.n)
     mut fdist := [0 for _ in 0..NDIST]
-    mut ps := List[int]()
+    mut ps := List[u16]()
     mut xo := List[u8]()
     mut xacc := 0
     mut xn := 0
-    for i in 0..k
-        t := toks[i]
+    # the repeat distances (fast.ail)
+    mut reps := [REP_INIT0, REP_INIT1, REP_INIT2]
+    # Wrapping operations in both passes (the values of `+ - *` without an overflow test
+    # each): counts and indexes are below 2^32, xacc holds under 32 + 25 bits, a state
+    # under 2^12 and racc under 2^44 (rn < 32 plus a symbol's bits), deltas under 2^48.
+    # while, not for: see transforms.
+    mut i := 0
+    while i < k
+        e := toks[i].to_int()
+        t := e.bit_and(1023)
         if t < 256
-            flit[t] += 1
-            ps.push(t)
+            flit[t] = flit[t].wrapping_add(1)
+            ps.push(t.bit_and(255).to_u16())
         else
-            le := lt[t - 256]
+            le := lt[t.wrapping_sub(256)]
             ls := le.bit_and(511)
-            d := dists[i]
-            de := if d <= 1024 then dt[d] else dt[1025 + (d - 1).shr(8)]
-            dc := de.bit_and(63)
-            flit[ls] += 1
-            fdist[dc] += 1
-            ps.push(ls + (dc + 1).shl(9))
+            d := e.shr(10)
             lk := le.shr(9).bit_and(15)
-            v := le.shr(13) + (d - de.shr(11)).shl(lk)
+            mut dc := REP0
+            mut v := le.shr(13)
+            mut nx := lk
+            if d > 4 and d == reps[0]
+                dc = REP0
+            elif d > 4 and d == reps[1]
+                dc = REP0 + 1
+                reps[1] = reps[0]
+                reps[0] = d
+            else
+                if d > 4 and d == reps[2]
+                    dc = REP0 + 2
+                else
+                    de := if d
+                        <= 1024 then dt[d] else dt[d.wrapping_sub(1).shr(8).wrapping_add(1025)]
+                    dc = de.bit_and(63)
+                    v = v.wrapping_add(d.wrapping_sub(de.shr(11)).shl(lk))
+                    nx = nx.wrapping_add(de.shr(6).bit_and(31))
+                reps[2] = reps[1]
+                reps[1] = reps[0]
+                reps[0] = d
+            flit[ls] = flit[ls].wrapping_add(1)
+            fdist[dc] = fdist[dc].wrapping_add(1)
+            ps.push(ls.wrapping_add(dc.wrapping_add(1).shl(9)).bit_and(65535).to_u16())
             xacc = xacc.bit_or(v.shl(xn))
-            xn += lk + de.shr(6).bit_and(31)
+            xn = xn.wrapping_add(nx)
             if xn >= 32
                 xo.push(xacc.bit_and(255).to_u8())
                 xo.push(xacc.shr(8).bit_and(255).to_u8())
                 xo.push(xacc.shr(16).bit_and(255).to_u8())
                 xo.push(xacc.shr(24).bit_and(255).to_u8())
                 xacc = xacc.shr(32)
-                xn -= 32
+                xn = xn.wrapping_sub(32)
+        i = i.wrapping_add(1)
     while xn > 0
         xo.push(xacc.bit_and(255).to_u8())
         xacc = xacc.shr(8)
@@ -200,33 +226,36 @@ fn encode(tk Toks) List[u8]
     # pass 2: encode backwards. Each symbol's bits go under the ones already written
     # (racc = racc << nb | bits) and 32-bit words leave from the top, so rb holds the
     # state stream's words last first, aligned to its end.
-    mut rb := List[int]()
+    mut rb := List[u32]()
     mut racc := 0
     mut rn := 0
-    for j in 0..k
-        p := ps[k - 1 - j]
+    # while, not for, and wrapping operations: see pass 1.
+    mut q := k
+    while q > 0
+        q = q.wrapping_sub(1)
+        p := ps[q].to_int()
         if p >= 512
-            ds := p.shr(9) - 1
+            ds := p.shr(9).wrapping_sub(1)
             de := dtt[ds]
-            dnb := (xd.shl(32) + de).shr(48)
+            dnb := xd.shl(32).wrapping_add(de).shr(48)
             dh := xd.shr(dnb)
-            racc = (racc - dh).shl(dnb) + xd
-            rn += dnb
-            xd = dst[dh + de.bit_and(4294967295)]
+            racc = racc.wrapping_sub(dh).shl(dnb).wrapping_add(xd)
+            rn = rn.wrapping_add(dnb)
+            xd = dst[dh.wrapping_add(de.bit_and(4294967295))]
         s := p.bit_and(511)
         e := ltt[s]
-        nb := (xc.shl(32) + e).shr(48)
+        nb := xc.shl(32).wrapping_add(e).shr(48)
         h := xc.shr(nb)
-        racc = (racc - h).shl(nb) + xc
-        rn += nb
-        nx := lst[h + e.bit_and(4294967295)]
+        racc = racc.wrapping_sub(h).shl(nb).wrapping_add(xc)
+        rn = rn.wrapping_add(nb)
+        nx := lst[h.wrapping_add(e.bit_and(4294967295))]
         xc = xp
         xp = nx
         if rn >= 32
-            rn -= 32
+            rn = rn.wrapping_sub(32)
             w := racc.shr(rn)
-            rb.push(w)
-            racc -= w.shl(rn)
+            rb.push(w.bit_and(4294967295).to_u32())
+            racc = racc.wrapping_sub(w.shl(rn))
     # the three starting states head the stream: xp holds token 0's state (xa0), xc xa1.
     # Afterwards the rn < 32 bits left in racc are the stream's first bits.
     racc = racc.shl(LD) + (xd - TD)
@@ -235,14 +264,14 @@ fn encode(tk Toks) List[u8]
     if rn >= 32
         rn -= 32
         w0 := racc.shr(rn)
-        rb.push(w0)
+        rb.push(w0.bit_and(4294967295).to_u32())
         racc -= w0.shl(rn)
     racc = racc.shl(LL) + (xp - TL)
     rn += LL
     if rn >= 32
         rn -= 32
         w1 := racc.shr(rn)
-        rb.push(w1)
+        rb.push(w1.bit_and(4294967295).to_u32())
         racc -= w1.shl(rn)
     mut head_out := List[u8]()
     head_out.push(VERSION.to_u8())
@@ -259,7 +288,7 @@ fn encode(tk Toks) List[u8]
         mlen = mlen.shr(7)
     res.push(mlen.to_u8())
     for j in 0..m
-        racc = racc.bit_or(rb[m - 1 - j].shl(rn))
+        racc = racc.bit_or(rb[m - 1 - j].to_int().shl(rn))
         res.push(racc.bit_and(255).to_u8())
         res.push(racc.shr(8).bit_and(255).to_u8())
         res.push(racc.shr(16).bit_and(255).to_u8())

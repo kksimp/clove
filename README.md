@@ -10,6 +10,7 @@ same bytes. It is the larger program for comparing AIL with C and with 7-Zip.
 ./ail run clove.ail l --json out.clove            # list (--json for agents)
 ./ail run clove.ail t out.clove                   # test: decode every block, check CRCs
 ./ail run clove.ail x out.clove dir               # extract
+./ail run clove.ail a --json out.clove src/       # a, c, x, d, t: one JSON summary, or -q for nothing
 ./ail run clove.ail read out.clove a.txt --range 0:4096   # part of one file, decoding only its blocks
 ./ail run clove.ail grep out.clove "TODO" -i      # lines holding the text; the trigram index skips blocks that cannot match
 ./ail run clove.ail describe --json out.clove     # kinds, line counts, codecs, index size, without decoding
@@ -18,11 +19,17 @@ same bytes. It is the larger program for comparing AIL with C and with 7-Zip.
 bench.sh corpus.txt                               # native build vs gzip/xz/zstd/7z
 ```
 
+`a`, `c`, `x`, `d` and `t` print a line per file and a total by default. With `--json` they print
+one object instead, `{"ok": true, "archive": ..., "entries": N, "bytes_in": N, "bytes_out": N,
+"blocks": N, "ms": N}` (`bytes_in` is what the command read: the files for `a`, the archive for `x`
+and `t`; `bytes_out` what it wrote or checked), and with `-q` nothing on success (`-q` wins over
+`--json`). Errors go to standard error either way, with a non-zero exit.
+
 Blocks compress and decode on every core. `-t N` with any command caps the
 threads at N (1 to 64; `AIL_THREADS=N` does the same); the archive's bytes do not
 depend on it.
 
-## Archive format (`CLV6`)
+## Archive format (`CLV7`)
 
 Fixed-width integers are little-endian; `varint` is unsigned LEB128 (at most 8 bytes).
 The whole index is at the front, so one read finds any block of any file. The entries'
@@ -31,20 +38,26 @@ then files sorted by extension and name, so files alike share blocks and a small
 starts with a warm model); the stream is cut into independent blocks.
 
 ```
-head:  "CLV6" | varint entry count | varint block count | varint block size | varint stream length
-       | varint index length | varint packed index length | u8 index codec (0 stored, 2 lz, 3 fast)
-       | u32 CRC32 of the index
+head:  "CLV7" | varint entry count | varint block size in KB | varint stream length
+       | varint index length * 4 + index codec (0 stored, 2 lz, 3 fast)
+       | varint packed index length (only when the codec is not 0) | u32 CRC32 of the index
+       (the block count is the stream length divided by the block size, rounded up)
 index: packed with the codec; unpacked, one column after another:
        per entry: varint bytes shared with the previous entry's name
        per entry: varint length of the rest of the name
        the rest of every name, joined (names are UTF-8, relative, no "..", at most 64 KB)
-       per entry: u8 kind (0 file, 1 directory, 2 link)
-       per entry: varint size;  per entry: varint mode
+       per entry: u8 kind (0 file, 1 directory, 2 link, 3 duplicate file; plus 4 when the
+                  file's bytes hold a NUL byte, on kinds 0 and 3 only)
+       per duplicate: varint how many entries back its file is (an earlier kind 0 entry
+                      with bytes of its own; the duplicate adds nothing to the stream)
+       per entry: varint size (0 for a duplicate: its file's);  per entry: varint mode
        per entry: varint modified ms minus the previous entry's (zigzag: 2d, or -2d-1 when negative)
        per entry: varint newlines before the entry in its first block;  per entry: varint newlines in it
+                  (both 0 for a duplicate: its file's)
        per block: varint packed length;  per block: u32 CRC32 of the raw block
        per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits filter
-       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved
+       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved for primed blocks (the block
+       continues the previous block's group); bit 7 the block holds a NUL byte (stored blocks too)
 data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it;
        a block with filter 3 starts with a descriptor byte: low 4 bits the filter (1 x86-64,
        2 ARM64, 3 delta), high 4 bits the delta stride
@@ -57,6 +70,17 @@ keeps the file header's filter where there is one). The delta filter stores each
 difference from the byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or
 8) comes from the order-0 entropy of a sample, and the block keeps it only when it codes smaller.
 
+CLV7 (from CLV6): whole-file dedup, a smaller head, no trailer on archives of one block or
+none, engine bit 7, and fast blocks of version 4. At `a`, files that share a size with another
+file are keyed by a hash of their first block and compared byte for byte (never by hash alone);
+a file equal to an earlier one becomes a duplicate entry. `x` copies it from its file, and `l`,
+`read`, `grep` and `describe` treat it as a whole file (`l` shows packed 0). Each file also
+records whether its own bytes hold a NUL byte (`describe --json` shows it as `nul`), so a text
+file is known as text even when it shares a block with a binary one. A block shorter than
+64 KB (a small input, or a stream's last block) is packed with fast and opt, and with cm too
+when it is the whole input, and keeps the smallest. The archive of an empty file is about 27
+bytes plus its name.
+
 Columns put alike values together, so the index packs well: 20,000 tiny JSON files make an index
 of 0.97 MB in CLV5 and 22 KB in CLV6. The index is packed with the fast engine, or with lz when
 that is at least a third smaller (fast decodes about four times faster, and `l`, `read` and `grep`
@@ -67,7 +91,13 @@ CRC covers the whole index, so a damaged archive gives `clove.format`, never a t
 Blocks (default 1 MB for fast, 4 MB for max) are independent, so `a`, `x`, `t` and `read` work one block per
 core with `par for`, reading only the bytes they need, and `read FILE --range A:B` decodes only the blocks it needs.
 A block of bytes that look incompressible (random, already compressed) is stored without going
-through an engine (`probe/probe.ail`). A symbolic link is stored as
+through an engine (`probe/probe.ail`). In max mode a block cm would code barely smaller
+than fast is coded with fast, which costs a twentieth of cm's time to compress and a hundredth
+to decode (`pick/pick.ail`): a sample of eight 16 KB slices is coded with both engines, and
+when cm's gain on it is under `--trade PCT` percent (default 1) the block goes to fast; from
+10% cm runs alone; in between both run and the smaller is kept. `--trade 0` never skips cm, so
+the archive is never bigger than plain max. The engine byte records the codec per block, so
+the reader needs nothing new. A symbolic link is stored as
 kind 2 with its target as its bytes. `x` writes every file first, then makes the links (so no
 file is ever written through one; a link that cannot be made is reported and skipped), then
 restores modes (the rwx bits only; set-id and sticky bits are dropped, as tar does for a user
@@ -76,7 +106,9 @@ who is not root) and modified times, directories last.
 ## Trigram trailer (`CLX2`, `search/search.ail`)
 
 Optional, after the last block; readers that do not know it ignore it, and `grep` falls back
-to scanning every block when it is missing.
+to scanning every block when it is missing. An archive of one block or none has no trailer: its
+one block is always a candidate, its newline count is the sum of the entries' newlines, and its
+text flag is engine bit 7.
 
 ```
 per block: u32 newline count | u8 text flag (no NUL byte) | u8 k (0, or 6..15) | 2^k bits Bloom filter
@@ -84,18 +116,21 @@ then:      u32 trailer length (this word and the magic included) | "CLX2"
 ```
 
 A binary block (one holding a NUL byte) has k 0 and no filter bytes: its trigrams would fill any
-filter, so it would cost 4 KB and rule nothing out. `grep -a` scans such blocks. An archive whose
+filter, so it would cost 4 KB and rule nothing out, and it is a candidate for every text: the text
+files that share it are still searched. An archive whose
 stream is at most 256 KB has k 0 on every block: `grep` decodes each block at most once and
 decoding so little takes about a millisecond, so the filter would only cost bytes (a 10 KB text
 file's archive is about 1 KB smaller).
 
 A trigram is folded to ASCII lower case, hashed to 15 bits, and set in the block's filter, which is
 folded in half while under 30% full. A block's filter also holds the trigrams that start in its
-last two bytes, so a candidate block is one whose filter holds the first trigram of the text, and
-every trigram in its own filter or its successor's; the successor is decoded too, so matches that
-cross a boundary are found. `grep` treats the text as a literal (at most one block long), reports
-the first match per line with file, line, the match's byte offset and the text around it (at most 512 bytes), skips blocks with a NUL byte
-unless `-a`, and stops at `--max` lines (default 200). Line numbers come from the newline counts,
+last two bytes. A candidate block is one whose filter holds every trigram of the text, or a run of
+its first trigrams while the successor's filter (or a successor with no filter) holds the rest, the
+split a match that crosses the boundary makes. The successor of a candidate is decoded only when it
+is a candidate itself, when the candidate's last bytes start the text, or when the candidate's last
+hit's line runs on into it, so matches and lines that cross a boundary are found. `grep` treats the text as a literal (at most one block long), reports
+the first match per line with file, line, the match's byte offset and the text around it (at most 512 bytes), skips files whose bytes hold a NUL
+byte unless `-a`, and stops at `--max` lines (default 200). Line numbers come from the newline counts,
 so no earlier block is decoded.
 
 ### Search semantics
@@ -104,8 +139,10 @@ so no earlier block is decoded.
   there is no regex, no Unicode normalisation and no word matching. At most one block long.
 - **`-i` folds ASCII only** (`A-Z` to `a-z`), in the filter and in the match. `É` does not match `é`.
 - **Under three bytes** no trigram exists, so every text block is a candidate and is scanned.
-- **Binary data.** A block holding a NUL byte is skipped unless `-a`; `--json` reports the count as
-  `skipped_binary`. Text in UTF-16 or other NUL-bearing encodings therefore needs `-a`.
+- **Binary data.** A file whose bytes hold a NUL byte (the index's per-file flag) is skipped unless
+  `-a`; `--json` reports the number of such files as `skipped_binary`. A text file that shares a block
+  with a binary one is searched. Text in UTF-16 or other NUL-bearing encodings needs `-a`.
+  `describe` reports `content` per file the same way: `binary` (a NUL byte), `text`, or `unknown` (empty).
 - **Lines.** A line ends at `\n` or at the end of its file. One hit per line; `line` counts from 1 and comes from the newline counts,
   `offset` is the match's byte offset in the file. Lines longer than a block are cut at the block
   and its successor, and the text shown is at most 512 bytes around the match.
@@ -118,7 +155,9 @@ so no earlier block is decoded.
 `serve` speaks MCP (JSON-RPC, one message per line) with tools `clove_list`, `clove_describe`,
 `clove_read` and `clove_grep`; tool errors carry the same `clove.usage` and `clove.format` rules.
 It keeps the last archive's parsed index and trailer, and reads them again only when the path, size
-or modified time changes.
+or modified time changes; it also keeps the blocks the last `clove_read` decoded (reading the files of
+one block decodes it once) and the last `clove_list` or `clove_describe` text. The server is read-only:
+it has no add or extract tool.
 
 ## In-place extraction (`x --in-place`)
 
@@ -147,7 +186,7 @@ gives up its copy): on the Linux cloud container `x --in-place` of 20,000 tiny f
 ## Error rules
 
 - `clove.usage`: a command line the tool can't act on; the message says what is missing.
-- `clove.format`: the archive is not CLV2, is truncated, or a block fails its CRC.
+- `clove.format`: the archive is not CLV7, is truncated, or a block fails its CRC.
 
 ## The fast engine (`fast/fast.ail`)
 
