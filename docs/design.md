@@ -156,3 +156,13 @@ then `mut xs := ys` and a write, or returning a `List[u8]` parameter that the ca
 object for 4 MB. A list made by a comprehension copies at 1 byte. `decode` therefore never binds the result of
 `part.to_list()` to a `mut` variable or returns it from a function (the old `mut dec := comp`); `pack` has the same
 pattern (`mut c := src`, where `src` can be `raw.to_list()`).
+
+**Correction (2026-11-29, Q2).** `bytes.to_list()` itself allocates an 8-byte-per-element list beside the
+packed one, with no copy needed (seen by logging large allocations in the runtime): 8 MB of garbage per 1 MB
+block. The census harness made its block that way, so every row above includes 8n of it (32 MB at 4 MB). With a
+comprehension (`[b[k] for k in 0..b.len()]`, also faster) the 4 MB block's live sets are: none 6, lz 5 28, opt 44 MB
+(the finder tables became u32 in PR 41; the opt per-window arrays are a few KiB). The `cm` row about `out` is out of
+date: `cm.decompress` returns `m.buf`. `pack`, `decode` and the index now build lists by comprehension
+(`byte_list`). At 4 threads on 64 MB, median of 5 (opt: 3): fast add logs 852 -> 443 MB, ELF 934 -> 520 MB, opt add
+logs 714 -> 469 MB, with wall 5-20% lower and the same bytes. `Writer.add` (`piece.to_list()`) and `read`
+(`blk[lo..hi].to_list()`) still call it.

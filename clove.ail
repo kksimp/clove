@@ -192,9 +192,18 @@ TRIAL_PCT := 98
 fn delta_wins(blk List[u8], stride int, engine int) bool
     s := filt.sample(blk)
     f := filt.delta(s, stride, true)
-    a := if engine == 4 then fast.compress(s, 8).len() else lz.compress(s, 1).len()
-    b := if engine == 4 then fast.compress(f, 8).len() else lz.compress(f, 1).len()
-    b * 100 < a * TRIAL_PCT
+    trial_size(
+        f,
+        if engine == 4 then 4 else 1,
+    ) * 100 < trial_size(s, if engine == 4 then 4 else 1) * TRIAL_PCT
+
+## The coded size the filter trials judge by: `how` 4 is the fast engine (level 8), 1 is
+## lz level 1. These settings are part of the filters' behaviour (TRIAL_PCT is calibrated
+## on them, and they decide archive bytes): do not retune them for speed. An engine change
+## that alters these levels' output can move filter choices, so re-run the c16 and mixed
+## bench after one.
+fn trial_size(d List[u8], how int) int
+    if how == 4 then fast.compress(d, 8).len() else lz.compress(d, 1).len()
 
 ## ---- per-segment filters ----
 ## A block is cut into SEG-byte segments; each gets a filter code from a WIN-byte window
@@ -290,8 +299,8 @@ fn trial(blk List[u8], pl List[int], engine int) List[int]
 ## the delta runs stay when they win by TRIAL_PCT.
 fn whole_trial(blk List[u8], p1 List[int]) List[int]
     p2 := no_delta(p1)
-    ca := fast.compress(apply(blk, p2, true), 8).len()
-    cb := fast.compress(apply(blk, p1, true), 8).len()
+    ca := trial_size(apply(blk, p2, true), 4)
+    cb := trial_size(apply(blk, p1, true), 4)
     if cb * 100 < ca * TRIAL_PCT then p1 else p2
 
 fn run_trial(blk List[u8], pl List[int], engine int) List[int]
@@ -454,8 +463,7 @@ fn pack(data bytes, bsize int, engine int, kinds List[int], alone bool) Packed
         par for i in first..last
             s := i * bsize
             e := (s + bsize).min(data.len())
-            raw := data[s..e]
-            blk := raw.to_list()
+            blk := [data[k] for k in s..e]
             hint := kinds[i]
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
@@ -555,8 +563,7 @@ fn decode(
     # constructor calls, and no method that changes a captured value; anything else runs
     # the loop on one core.
     par for i in first..last
-        part := data[offs[i] - base..offs[i] - base + clens[i]]
-        comp := part.to_list()
+        comp := [data[k] for k in offs[i] - base..offs[i] - base + clens[i]]
         kind := engines[i].shr(4).bit_and(3)
         codec := engines[i].bit_and(15)
         raw := if codec == 0 then comp else unpack(comp, rawlens[i], codec, kind)
@@ -734,7 +741,7 @@ fn parse_head(b bytes, path str) Head ! CloveError
 fn index_body(b bytes, h Head) bytes ! CloveError
     if h.dstart > b.len()
         return Bad(why: "truncated at byte {b.len()}: the index ends at {h.dstart}")
-    packed := b[h.pstart..h.dstart].to_list()
+    packed := [b[k] for k in h.pstart..h.dstart]
     mut raw := packed
     if h.codec == 2
         raw = lz.decompress(packed, h.rawlen)
@@ -1072,6 +1079,9 @@ fn index_raw(files List[FileEnt], clens List[int], crcs List[int], engines List[
     h.extend(engines)
     h
 
+fn byte_list(b bytes) List[u8]
+    [b[k] for k in 0..b.len()]
+
 fn header_bytes(
     bsize int,
     total int,
@@ -1080,7 +1090,7 @@ fn header_bytes(
     crcs List[int],
     engines List[int],
 ) bytes
-    raw := to_bytes(index_raw(files, clens, crcs, engines)).to_list()
+    raw := byte_list(to_bytes(index_raw(files, clens, crcs, engines)))
     mut body := raw
     mut codec := 0
     if raw.len() >= 64
@@ -1101,7 +1111,7 @@ fn header_bytes(
     if codec != 0
         uv(mut h, body.len())
     put(mut h, crc.crc32(raw), 4)
-    mut out := to_bytes(h).to_list()
+    mut out := byte_list(to_bytes(h))
     out.extend(body)
     bytes.from_list(out)
 
