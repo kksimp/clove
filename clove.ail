@@ -2,7 +2,7 @@
 ## context-mixing engine (cm/), chosen per block.
 ##
 ##     clove.ail a [-m fast|opt|max] [-b BLOCK_KB] ARCHIVE PATH... add files and directories
-##     clove.ail x ARCHIVE [DIR]                        extract (into DIR, default .)
+##     clove.ail x [--in-place] ARCHIVE [DIR]           extract (into DIR, default .); in place: the archive shrinks as files come out
 ##     clove.ail l [--json] ARCHIVE                     list
 ##     clove.ail t [--json] ARCHIVE                     test: decode every block, check CRCs
 ##     clove.ail read ARCHIVE FILE [--range A:B] [--out PATH]
@@ -13,7 +13,7 @@
 ##     clove.ail serve                                  MCP server on stdin and stdout: list, describe, read, grep
 ##     clove.ail bench FILE [-m fast|opt|max] [-b BLOCK_KB]      ratio and speed, with a round-trip check
 ##
-## Blocks are independent: they compress and decode on all cores (`par for`),
+## Blocks are independent: they compress and decode on all cores (`par for`; `-t N` caps the threads),
 ## and the index at the front of the archive finds any block with no scan.
 ## Format: README.md. Errors carry a rule ID (`clove.format`, `clove.usage`).
 
@@ -21,14 +21,20 @@ use cm
 use crc
 use exe
 use fast
+use filt
 use lz
 use probe
 use search
 
 MAGIC := b"CLV6"
-## Blocks per `par for`. The runtime runs a loop on the pool only when it has at least
-## twice as many iterations as cores (rt.par_worth), so this must exceed 2x any core count.
-BATCH := 64
+
+## Blocks per `par for` when packing: four per pool thread, so every thread gets work
+## and the chunks even out (conc.par.17), clamped to 8..64 (decoding: `decode_batch`).
+## A written `par for` whose body calls a function goes to the pool from two iterations
+## (conc.par.14). Fewer blocks in flight keep peak memory down; the bytes do not change.
+fn batch_blocks() int
+    (4 * task.threads()).max(8).min(64)
+
 BLOCK_FAST := 1048576
 BLOCK_MAX := 4194304
 MAX_BLOCK := 1073741824
@@ -48,7 +54,8 @@ USAGE := """
                                         matching a shell pattern (*, ?), such as -x '*.o' -x .git
       c FILE [OUT]                      one file to OUT (default FILE.clove), the gzip way
       d FILE.clove [DIR]                the same as x
-      x ARCHIVE [DIR]                   extract into DIR (default .)
+      x [--in-place] ARCHIVE [DIR]      extract into DIR (default .); --in-place gives the archive's
+                                        space back as it goes (one batch of blocks spare) and removes it
       l [--json] ARCHIVE                list
       t [--json] ARCHIVE                test every block
       read ARCHIVE FILE [--range A:B] [--out PATH]
@@ -58,6 +65,8 @@ USAGE := """
       describe [--json] ARCHIVE         files, kinds, line counts, engines, index size
       serve                             MCP server on stdin/stdout (tools clove_list, clove_describe, clove_read, clove_grep)
       bench FILE [-m fast|opt|max] [-b BLOCK_KB]   ratio, speed and round-trip check
+      -t N                              with any command: at most N threads (default every core,
+                                        or AIL_THREADS); the archive's bytes are the same for any N
     """
 
 error enum CloveError
@@ -130,15 +139,53 @@ fn raw_len(size int, bsize int, i int) int
 ## Compresses `data` block by block (a block that looks incompressible, probe.ail,
 ## or that does not shrink, is stored) and builds each block's search entry.
 ## The engine byte: the codec in the low 4 bits (0 stored, 1 cm, 2 lz, 3 fast) and the
-## executable filter in the next 2 (0 none, 1 x86-64, 2 ARM64; never on stored blocks).
+## filter in the next 2 (0 none, 1 x86-64, 2 ARM64, 3 described; never on stored blocks).
+## Filter 3: the payload starts with a descriptor byte, the filter id in its low 4 bits
+## (1 x86-64, 2 ARM64, 3 delta, filt.ail) and the delta stride in its high 4 bits. Bit 6
+## is reserved for the opt window.
 ## `engine` is 1 (max: cm), 2 (lz level 5), 3 (opt: lz level 9, coded as lz) or 4 (fast).
-## `kinds[i]` is the executable filter for block i (the kind of the file at its first byte).
+## `kinds[i]` is the executable filter of the file at block i's first byte, a hint beside
+## the one chosen from the block's content (exe.choose).
 ## The opt engine's search depths: CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP override the
 ## defaults (32 and 8), for benchmarks only.
 fn opt_depths()(int, int)
     depth := (env.get("CLOVE_OPT_DEPTH") else "32").to_int() else 32
     skip := (env.get("CLOVE_OPT_SKIP") else "8").to_int() else 8
     (depth, skip)
+
+## One block through the engine; `kind` is its executable filter (cm models machine code).
+fn code(src List[u8], engine int, kind int, odepth int, oskip int) List[u8]
+    if engine == 1
+        return cm.compress(src, kind)
+    if engine == 4
+        return fast.compress(src, 8)
+    if engine == 3
+        return lz.compress_tuned(src, odepth, oskip)
+    lz.compress(src, 5)
+
+## Percent of the unfiltered size the delta-filtered sample must code under in the trial
+## for an lz engine to take the stride. Calibrated on the bench corpus: image blocks trial
+## at 84 to 97% (1 MB) and audio at 81 to 86%, while a font block that opt codes 17% bigger
+## filtered trials at 117% with lz level 1 (and at 88% with the fast engine, which is why
+## lz engines trial with lz).
+TRIAL_PCT := 98
+
+## True when the block's sample (filt.sample) codes smaller after the delta filter with
+## `stride`, by the margin TRIAL_PCT: with the fast engine for fast, with lz level 1 for
+## the lz engines (its greedy parse ranks the two like opt does). About an eighth of a
+## 1 MB block coded twice with a quick engine, against coding the block twice.
+fn delta_wins(blk List[u8], stride int, engine int) bool
+    s := filt.sample(blk)
+    f := filt.delta(s, stride, true)
+    a := if engine == 4 then fast.compress(s, 8).len() else lz.compress(s, 1).len()
+    b := if engine == 4 then fast.compress(f, 8).len() else lz.compress(f, 1).len()
+    b * 100 < a * TRIAL_PCT
+
+## The payload of a delta-filtered block: descriptor byte, then the coded residual.
+fn described(stride int, c List[u8]) List[u8]
+    mut out := [(3 + stride.shl(4)).to_u8()]
+    out.extend(c)
+    out
 
 fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     nb := nblocks(data.len(), bsize)
@@ -149,35 +196,55 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     mut parts := [List[u8]() for _ in 0..nb]
     mut crcs := [0 for _ in 0..nb]
     mut ents := [List[int]() for _ in 0..nb]
+    mut filts := [0 for _ in 0..nb]
+    bt := batch_blocks()
     mut first := 0
     while first < nb
-        last := (first + BATCH).min(nb)
+        last := (first + bt).min(nb)
         par for i in first..last
             s := i * bsize
             e := (s + bsize).min(data.len())
             raw := data[s..e]
             blk := raw.to_list()
-            kind := kinds[i]
+            # The executable filter comes from the block's content: data sections of programs
+            # code smaller unfiltered (lib opt 2.8%). cm keeps the file header's filter where
+            # there is one, since its machine-code contexts help those blocks (lib max 2%).
+            hint := kinds[i]
+            kind := if engine == 1 and hint != 0 then hint else exe.choose(blk)
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
-            if probe.incompressible(blk)
-                parts[i] = blk
+            # A delta stride is kept only when the block codes smaller with it; sampled
+            # data can look incompressible to the probe and still shrink after delta.
+            pick := if kind == 0 then filt.choose(blk, engine == 1) else 0
+            # lz engines: a quick trial on the sample settles the stride, so the block is
+            # coded once. cm codes both ways (its pick is rare, and only cm can tell).
+            stride := if pick > 0 and engine != 1 and not delta_wins(
+                blk,
+                pick,
+                engine,
+            ) then 0 else pick
+            parts[i] = blk
+            if stride > 0 and engine != 1
+                c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
+                if c2.len() + 1 < blk.len()
+                    parts[i] = described(stride, c2)
+                    filts[i] = 3
             else
-                src := if kind == 0 then blk else exe.filter(blk, kind, true)
-                mut c := src
-                if engine == 1
-                    c = cm.compress(src, kind)
-                elif engine == 4
-                    c = fast.compress(src, 8)
-                elif engine == 3
-                    c = lz.compress_tuned(src, odepth, oskip)
-                else
-                    c = lz.compress(src, 5)
-                parts[i] = if c.len() < blk.len() then c else blk
+                if not probe.incompressible(blk)
+                    src := if kind == 0 then blk else exe.filter(blk, kind, true)
+                    c := code(src, engine, kind, odepth, oskip)
+                    if c.len() < blk.len()
+                        parts[i] = c
+                        filts[i] = kind
+                if stride > 0
+                    c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
+                    if c2.len() + 1 < parts[i].len()
+                        parts[i] = described(stride, c2)
+                        filts[i] = 3
         first = last
     clens := [q.len() for q in parts]
     engines := [
-        if clens[i] == raw_len(data.len(), bsize, i) then 0 else codec_of(engine) + kinds[i].shl(4)
+        if clens[i] == raw_len(data.len(), bsize, i) then 0 else codec_of(engine) + filts[i].shl(4)
         for i in 0..nb
     ]
     mut index := List[int]()
@@ -210,7 +277,7 @@ fn decode(
     par for i in first..last
         part := data[offs[i] - base..offs[i] - base + clens[i]]
         comp := part.to_list()
-        kind := engines[i].shr(4)
+        kind := engines[i].shr(4).bit_and(3)
         codec := engines[i].bit_and(15)
         raw := if codec == 0 then comp else unpack(comp, rawlens[i], codec, kind)
         if raw.len() == rawlens[i] and crc.crc32(raw) == crcs[i]
@@ -219,18 +286,33 @@ fn decode(
                 out[i - first] = bytes.from_list(raw)
     Decoded(blocks: out, ok: ok)
 
-## The raw bytes of a coded block (codec 1 to 3). A stored block (codec 0) never comes
-## here: returning the parameter would copy it, and at the AIL pin a copy of a list made
-## by `bytes.to_list()` takes 8 bytes per element.
-fn unpack(comp List[u8], n int, codec int, kind int) List[u8]
+## The raw bytes of a coded block (codec 1 to 3) with filter field `fl`. A stored block
+## (codec 0) never comes here: returning the parameter would copy it, and at the AIL pin
+## a copy of a list made by `bytes.to_list()` takes 8 bytes per element.
+fn unpack(whole List[u8], n int, codec int, fl int) List[u8]
+    # Filter 3: the descriptor byte names the filter (low 4 bits) and the delta stride.
+    described := fl == 3 and whole.len() > 0
+    desc := if described then whole[0].to_int() else fl
+    kind := desc.bit_and(15)
+    stride := desc.shr(4)
+    exek := if kind == 1 or kind == 2 then kind else 0
     mut dec := List[u8]()
-    if codec == 1
-        dec = cm.decompress(comp, n, kind)
-    elif codec == 2
-        dec = lz.decompress(comp, n)
+    if described
+        dec = codec_body(whole[1..whole.len()], n, codec, exek)
     else
-        dec = fast.decompress(comp, n)
-    if kind == 0 then dec else exe.filter(dec, kind, false)
+        dec = codec_body(whole, n, codec, exek)
+    if exek > 0
+        return exe.filter(dec, exek, false)
+    if kind == 3 and stride > 0
+        return filt.delta(dec, stride, false)
+    dec
+
+fn codec_body(comp List[u8], n int, codec int, exek int) List[u8]
+    if codec == 1
+        return cm.decompress(comp, n, exek)
+    if codec == 2
+        return lz.decompress(comp, n)
+    fast.decompress(comp, n)
 
 ## What `decode` gives back: the decoded bytes of each block (empty unless kept), and 1
 ## for each block that passed its checks.
@@ -261,7 +343,7 @@ fn batch_decode(archive str, a Archive, lo int, hi int, keep bool) Decoded ! Clo
     end := a.offs[hi - 1] + a.clens[hi - 1]
     data := part_of(archive, base, end)?
     if data.len() < end - base
-        return Bad(why: "the archive ends inside block {hi - 1}")
+        return Bad(why: "the archive ends inside block {hi - 1}{inplace_cut_note(archive, a)}")
     out := decode(data, base, a.offs, a.clens, a.engines, a.crcs, rl, lo, hi, keep)
     for i in lo..hi
         if out.ok[i - lo] == 0
@@ -451,7 +533,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
         raw := raw_len(total, bsize, k)
         codec := eng.bit_and(15)
         if codec > 3
-            or eng.shr(4) > 2
+            or eng.shr(4) > 3
             or (codec == 0 and eng != 0)
             or clen < 1
             or clen > raw
@@ -697,7 +779,7 @@ struct Writer
 
 ## Bytes in one batch: `add` packs when `buf` reaches it.
 fn Writer.batch(self) int
-    BATCH * self.bsize
+    batch_blocks() * self.bsize
 
 ## How many bytes the next piece may hold: up to the end of the current batch, so a
 ## batch never needs slicing out of `buf`.
@@ -824,7 +906,7 @@ fn cmd_add(
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
     # Copy the packed blocks after the header a batch at a time, so memory does not grow
     # with the archive.
-    step := BATCH * bsize
+    step := batch_blocks() * bsize
     tsize := fs.metadata(tmp)?.size
     mut at := 0
     while at < tsize
@@ -1141,7 +1223,7 @@ fn grep_batch(archive str, a Archive, gs List[int]) Decoded ! CloveError | fs.Io
     gend := a.offs[last] + a.clens[last]
     data := part_of(archive, gbase, gend)?
     if data.len() < gend - gbase
-        return Bad(why: "the archive ends inside block {last}")
+        return Bad(why: "the archive ends inside block {last}{inplace_cut_note(archive, a)}")
     decode(
         data,
         gbase,
@@ -1155,7 +1237,7 @@ fn grep_batch(archive str, a Archive, gs List[int]) Decoded ! CloveError | fs.Io
         true,
     )
 
-## A batch of blocks to decode stops at BATCH blocks or at a gap this wide, so a sparse
+## A batch of blocks to decode stops at decode_batch() blocks or at a gap this wide, so a sparse
 ## set of candidates does not read the archive between them.
 GREP_GAP := 262144
 
@@ -1279,7 +1361,7 @@ fn grep_in(
                 while not have[top]
                     mut gs := [need[ni]]
                     ni += 1
-                    while ni < need.len() and gs.len() < BATCH
+                    while ni < need.len() and gs.len() < decode_batch()
                         prev := gs[gs.len() - 1]
                         if a.offs[need[ni]] - (a.offs[prev] + a.clens[prev]) > GREP_GAP
                             break
@@ -1584,6 +1666,226 @@ fn cmd_serve()
             "ping" => reply(id, "\"result\": \{}")
             _ => reply(id, "\"error\": \{\"code\": -32601, \"message\": \"method not found\"}")
 
+## In-place extraction (`x --in-place`): the archive gives its space back as files come out,
+## so the free space needed is one batch of raw blocks, not a second copy of the output.
+## Blocks are decoded from the last one backwards a batch at a time; each block's bytes go to
+## their files at their own offsets (`fs.write_at` grows a file with zeros, so a file touched
+## first by its tail needs nothing special); the files the batch wrote are synced, and only
+## then is the archive cut to the start of the batch's lowest block. The search trailer goes
+## with the first cut; the index at the front stays readable to the end, and the archive is
+## removed last. A stopped run leaves a shorter archive that `x --in-place` finishes: the
+## blocks still whole are those that end within the file, and a batch written but not cut is
+## written again with the same bytes. Link targets are kept in `ARCHIVE.clove-links` (synced
+## before the cut that drops their bytes) until the links are made at the end.
+fn cmd_extract_in_place(archive str, dir str) ! CloveError | fs.IoError
+    inplace_run(archive, dir, 0, -1)?
+
+## What a reader adds to "the archive ends inside block N" when the archive ends exactly at a
+## block's start, as one cut by a stopped `x --in-place` does.
+fn inplace_cut_note(archive str, a Archive) str
+    m := fs.metadata(archive) else return ""
+    for o in a.offs
+        if o == m.size
+            return "; a stopped x --in-place cut it there, and only x --in-place can finish it"
+    ""
+
+## The side file that keeps link targets across cuts.
+fn inplace_links_path(archive str) str
+    "{archive}.clove-links"
+
+## The side file's first bytes: a tag and the CRC32 of the archive's head and index, so a
+## side file left by another archive of the same name is never used.
+fn inplace_links_head(archive str, a Archive) bytes ! fs.IoError
+    dstart := if a.offs.len() > 0 then a.offs[0] else 0
+    c := crc.crc32(fs.read_range(archive, 0, dstart)?.to_list())
+    mut h := b"CLL1".to_list()
+    for k in 0..4
+        h.push(c.shr(8 * k).bit_and(255).to_u8())
+    bytes.from_list(h)
+
+## Runs the in-place extract, `per` blocks per batch (0: decode_batch()); with `stop` 0 or
+## more it returns after that many batches (tests use it for a stopped run). True when the
+## archive is fully extracted and removed.
+fn inplace_run(archive str, dir str, per int, stop int) bool ! CloveError | fs.IoError
+    a := load_archive(archive)?
+    nb := a.offs.len()
+    have := fs.metadata(archive)?.size
+    mut done := nb
+    while done > 0 and a.offs[done - 1] + a.clens[done - 1] > have
+        done -= 1
+    if nb > 0 and done < nb and have != a.offs[done]
+        return Bad(why: "{archive} ends at byte {have}, inside block {done}")
+    inplace_dirs(a, dir)?
+    mut links := List[int]()
+    mut targets := List[List[u8]]()
+    for k in 0..a.files.len()
+        if a.files[k].kind == 2
+            links.push(k)
+            targets.push([(0).to_u8() for _ in 0..a.files[k].size])
+    side := inplace_links_path(archive)
+    mut fresh := true
+    if links.len() > 0 and nb > 0
+        head := inplace_links_head(archive, a)?
+        if fs.exists(side)
+            fresh = not inplace_links_load(fs.read_bytes(side)?, head, a, links, mut targets)?
+        if fresh
+            fs.write_bytes(side, head)?
+            fs.sync(side)?
+    mut ends := List[int]()
+    for f in a.files
+        ends.push(f.off + f.size)
+    mut spare := 0
+    mut hi := done
+    mut batches := 0
+    while hi > 0
+        if stop >= 0 and batches == stop
+            return false
+        lo := (hi - (if per > 0 then per else decode_batch())).max(0)
+        out := batch_decode(archive, a, lo, hi, true)?
+        mut touched := Set[str]()
+        mut order := List[str]()
+        mut raw := 0
+        mut i := hi
+        while i > lo
+            i -= 1
+            blk := out.blocks[i - lo]
+            raw += blk.len()
+            inplace_spill(a, ends, i, blk, dir, mut touched, mut order)?
+        if links.len() > 0
+            rec := inplace_link_pieces(a, lo, hi, out.blocks, links, mut targets)
+            if rec.len() > 0
+                fs.append_bytes(side, rec)?
+                fs.sync(side)?
+        for p in order
+            fs.sync(p)?
+        fs.truncate(archive, a.offs[lo])?
+        spare = spare.max(raw)
+        hi = lo
+        batches += 1
+    finish(a, dir, links, targets)?
+    fs.remove(archive)?
+    if fs.exists(side)
+        fs.remove(side)?
+    for f in a.files
+        print("{f.name}")
+    if done < nb
+        io.eprint("clove: {archive}: finished a stopped in-place extract ({done} of {nb} blocks were left)")
+    io.eprint("clove: extracted in place; spare space needed: {spare} bytes (one batch of raw blocks)")
+    true
+
+## Checks every name, makes each directory once and the empty files (writing an empty file
+## again on a resumed run changes nothing).
+fn inplace_dirs(a Archive, dir str) ! CloveError | fs.IoError
+    for f in a.files
+        if not safe(f.name)
+            return Bad(why: "unsafe name {f.name}")
+    mut made := Set[str]()
+    for f in a.files
+        dest := dest_of(dir, f.name)
+        if f.kind == 1
+            if not made.contains(dest)
+                fs.make_dir(dest)?
+                made.add(dest)
+        else
+            parts := dest.split("/")
+            if parts.len() > 1
+                parent := parts[0..parts.len() - 1].join("/")
+                if not made.contains(parent)
+                    fs.make_dir(parent)?
+                    made.add(parent)
+            if f.size == 0 and f.kind == 0
+                fs.write_bytes(dest, b"")?
+
+## Writes the bytes of block `i` into the files they belong to, at their own offsets; `ends`
+## are the entries' end offsets in the stream (ascending), so the first file is found by
+## binary search. A file inside the block is written whole (truncating what was there); the
+## piece holding a longer file's end comes first and cuts the file to its size, so bytes of
+## an older file of that name never survive. Every path written is added to `order` once.
+fn inplace_spill(
+    a Archive,
+    ends List[int],
+    i int,
+    blk bytes,
+    dir str,
+    mut touched Set[str],
+    mut order List[str],
+) ! fs.IoError
+    bs := i * a.bsize
+    be := bs + blk.len()
+    mut k := lower_bound(ends, bs + 1)
+    while k < a.files.len() and a.files[k].off < be
+        f := a.files[k]
+        if f.kind == 0 and f.size > 0
+            lo := f.off.max(bs)
+            hi := (f.off + f.size).min(be)
+            piece := if lo == bs and hi == be then blk else blk[lo - bs..hi - bs]
+            dest := dest_of(dir, f.name)
+            if lo == f.off and hi == f.off + f.size
+                fs.write_bytes(dest, piece)?
+            else
+                fs.write_at(dest, lo - f.off, piece)?
+                if hi == f.off + f.size
+                    fs.truncate(dest, f.size)?
+            if not touched.contains(dest)
+                touched.add(dest)
+                order.push(dest)
+        k += 1
+
+## Copies the link bytes of blocks `lo..hi` into `targets` and returns them as side-file
+## records: varint link number, varint offset in the target, varint length, the bytes.
+fn inplace_link_pieces(
+    a Archive,
+    lo int,
+    hi int,
+    blocks List[bytes],
+    links List[int],
+    mut targets List[List[u8]],
+) bytes
+    mut rec := List[int]()
+    for i in lo..hi
+        bs := i * a.bsize
+        blk := blocks[i - lo]
+        be := bs + blk.len()
+        for j in 0..links.len()
+            f := a.files[links[j]]
+            if f.size > 0 and f.off < be and f.off + f.size > bs
+                p0 := f.off.max(bs)
+                p1 := (f.off + f.size).min(be)
+                uv(mut rec, j)
+                uv(mut rec, p0 - f.off)
+                uv(mut rec, p1 - p0)
+                for q in p0..p1
+                    v := blk[q - bs]
+                    targets[j][q - f.off] = v
+                    rec.push(v.to_int())
+    to_bytes(rec)
+
+## Replays a side file into `targets`; false (use a fresh one) when its head is not this
+## archive's. A record cut short by a stop is ignored: the batch it came from was not cut,
+## so its blocks are decoded again.
+fn inplace_links_load(
+    b bytes,
+    head bytes,
+    a Archive,
+    links List[int],
+    mut targets List[List[u8]],
+) bool ! CloveError
+    if b.len() < head.len() or b[0..head.len()] != head
+        return false
+    mut p := head.len()
+    while p < b.len()
+        j := rv(b, mut p) else return true
+        off := rv(b, mut p) else return true
+        n := rv(b, mut p) else return true
+        if j >= links.len() or off + n > a.files[links[j]].size
+            return Bad(why: "the link side file is damaged at byte {p}")
+        if n > b.len() - p
+            return true
+        for q in 0..n
+            targets[j][off + q] = b[p + q]
+        p += n
+    true
+
 fn mb_per_s(n int, ms int) str
     if ms <= 0
         return "-"
@@ -1635,6 +1937,8 @@ struct Opts
     only str
     skip List[str]
     words List[str]
+    threads int
+    in_place bool
 
 fn parse(args List[str]) Opts ! CloveError
     mut o := Opts(
@@ -1650,6 +1954,8 @@ fn parse(args List[str]) Opts ! CloveError
         only: "",
         skip: [],
         words: [],
+        threads: 0,
+        in_place: false,
     )
     mut i := 0
     while i < args.len()
@@ -1671,8 +1977,17 @@ fn parse(args List[str]) Opts ! CloveError
             else
                 return Usage(text: "-m is fast, lz, opt or max")
             i += 2
+        elif a == "-t"
+            n := word.to_int() else return Usage(text: "-t needs a number of threads")
+            if n < 1 or n > 64
+                return Usage(text: "-t is 1 to 64 threads")
+            o.threads = n
+            i += 2
         elif a == "--json"
             o.json = true
+            i += 1
+        elif a == "--in-place"
+            o.in_place = true
             i += 1
         elif a == "-x"
             if word == ""
@@ -1729,6 +2044,8 @@ fn main() !
         print(USAGE)
         return
     o := parse(args[1..])?
+    if o.threads > 0
+        task.set_threads(o.threads)
     w := o.words
     match args[0]
         "a" =>
@@ -1736,7 +2053,10 @@ fn main() !
             cmd_add(w[0], w[1..], o.bsize, o.engine, o.skip)?
         "x" =>
             require(w, 1, "x needs ARCHIVE")?
-            cmd_extract(w[0], if w.len() > 1 then w[1] else ".")?
+            if o.in_place
+                cmd_extract_in_place(w[0], if w.len() > 1 then w[1] else ".")?
+            else
+                cmd_extract(w[0], if w.len() > 1 then w[1] else ".")?
         "l" =>
             require(w, 1, "l needs ARCHIVE")?
             cmd_list(w[0], o.json)?
@@ -2046,14 +2366,16 @@ fn same_file(a str, b str) bool ! fs.IoError
     for _ in 0..14
         prog.push((0).to_u8())
     prog.extend([(62).to_u8(), (0).to_u8()])
+    # calls to four shared functions in each 4 KB block, so the content check picks the filter
     for k in 0..3000
-        rel := 50000 - k * 5
+        p := 18 + k * 8
+        rel := (p / 4096 * 4096 + 100 + (k % 4) * 64 - (p + 5)).bit_and(4294967295)
         prog.extend([
             (232).to_u8(),
             rel.bit_and(255).to_u8(),
             rel.shr(8).bit_and(255).to_u8(),
-            (0).to_u8(),
-            (0).to_u8(),
+            rel.shr(16).bit_and(255).to_u8(),
+            rel.shr(24).bit_and(255).to_u8(),
         ])
         prog.extend(test_bytes(3, k).to_list())
     fs.write_bytes("{root}/prog", bytes.from_list(prog))?
@@ -2064,3 +2386,105 @@ fn same_file(a str, b str) bool ! fs.IoError
         assert_eq(a.engines[0].shr(4), 1)
         cmd_extract(arc, "{root}/out{engine}")?
         assert(same_file("{root}/prog", "{root}/out{engine}/{root}/prog")?)
+
+## A tree for the in-place tests: several multi-block files, an executable, times and a link.
+fn inplace_tree(root str) bool ! fs.IoError
+    make_tree(root)?
+    fs.write_bytes("{root}/src/deep/second.bin", test_bytes(90000, 11))?
+    fs.write_bytes("{root}/src/third.txt", test_bytes(30001, 5))?
+    fs.write_text("{root}/src/tool.sh", "#!/bin/sh\necho hi\n")?
+    fs.set_mode("{root}/src/tool.sh", 493)?
+    fs.set_modified("{root}/src/one.txt", 1500000000000)?
+    fs.set_modified("{root}/emptydir", 1400000000000)?
+    mut linked := true
+    fs.symlink("one.txt", "{root}/src/link") else err
+        linked = false
+    linked
+
+## The trees `a` and `b` (made from `inplace_tree`) hold the same bytes, modes, times and link.
+fn inplace_same(a str, b str, linked bool) ! fs.IoError
+    for f in [
+        "empty.txt",
+        "src/one.txt",
+        "src/deep/big.bin",
+        "src/deep/second.bin",
+        "src/deep/er/exact.bin",
+        "src/third.txt",
+        "src/tool.sh",
+    ]
+        assert(same_file("{a}/{f}", "{b}/{f}")?)
+        assert_eq(fs.mode("{a}/{f}")?.bit_and(511), fs.mode("{b}/{f}")?.bit_and(511))
+        assert_eq(fs.metadata("{a}/{f}")?.modified_ms, fs.metadata("{b}/{f}")?.modified_ms)
+    assert_eq(fs.metadata("{a}/emptydir")?.modified_ms, fs.metadata("{b}/emptydir")?.modified_ms)
+    if linked
+        assert_eq(fs.read_link("{b}/src/link")?, "one.txt")
+
+## In place gives the tree plain `x` gives, and leaves no archive and no side file.
+@needs(fs) @test fn in_place_extract_matches_plain_extract()
+    root := "{TEST_DIR}/inplace"
+    linked := inplace_tree("{root}/in")?
+    arc := "{root}/t.clove"
+    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
+    cmd_extract(arc, "{root}/plain")?
+    assert(load_archive(arc)?.offs.len() > 12)
+    assert(inplace_run(arc, "{root}/out", 4, -1)?)
+    assert(not fs.exists(arc))
+    assert(not fs.exists(inplace_links_path(arc)))
+    inplace_same("{root}/plain/{root}/in", "{root}/out/{root}/in", linked)?
+
+## A run stopped between batches leaves a shorter archive that only x --in-place finishes,
+## with the same tree; so does a run stopped after writing a batch but before cutting it.
+@needs(fs) @test fn in_place_extract_resumes_after_a_stop()
+    root := "{TEST_DIR}/inplace2"
+    linked := inplace_tree("{root}/in")?
+    arc := "{root}/t.clove"
+    cmd_add(arc, ["{root}/in"], 4096, 4, [])?
+    cmd_extract(arc, "{root}/plain")?
+    whole := fs.read_bytes(arc)?
+    a := load_archive(arc)?
+    nb := a.offs.len()
+    assert(not inplace_run(arc, "{root}/out", 4, 2)?)
+    assert_eq(fs.metadata(arc)?.size, a.offs[nb - 8])
+    mut refused := false
+    cmd_test(arc, false) else err
+        refused = true
+    assert(refused)
+    assert(inplace_run(arc, "{root}/out", 4, -1)?)
+    inplace_same("{root}/plain/{root}/in", "{root}/out/{root}/in", linked)?
+    # Stopped after writing a batch but before its cut: the archive still whole.
+    fs.write_bytes(arc, whole)?
+    assert(not inplace_run(arc, "{root}/out2", 3, 1)?)
+    fs.write_bytes(arc, whole)?
+    assert(not inplace_run(arc, "{root}/out2", 5, 3)?)
+    fs.write_bytes(arc, whole[0..a.offs[nb - 5]])?
+    assert(inplace_run(arc, "{root}/out2", 0, -1)?)
+    inplace_same("{root}/plain/{root}/in", "{root}/out2/{root}/in", linked)?
+    # A cut archive with a damaged length is refused, not extracted.
+    fs.write_bytes(arc, whole[0..a.offs[nb - 5] - 1])?
+    mut bad := false
+    _ := inplace_run(arc, "{root}/out3", 0, -1) else err
+        bad = true
+        false
+    assert(bad)
+
+## A stride-3 random walk (pixels): every engine keeps the delta filter when it codes
+## smaller, and the archive extracts the same bytes.
+@needs(fs) @test fn sampled_data_round_trips_through_the_delta_filter()
+    root := "{TEST_DIR}/delta"
+    fs.make_dir(root)?
+    mut px := List[u8]()
+    mut v := [10, 90, 200]
+    mut x := 7
+    for i in 0..60000
+        x = (x * 1103515245 + 12345).bit_and(2147483647)
+        c := i % 3
+        v[c] = v[c] + x.shr(16).bit_and(7) - 3
+        px.push(v[c].bit_and(255).to_u8())
+    fs.write_bytes("{root}/img", bytes.from_list(px))?
+    for engine in [4, 3, 2, 1]
+        arc := "{root}/d{engine}.clove"
+        cmd_add(arc, ["{root}/img"], 16384, engine, [])?
+        a := parse_archive(fs.read_bytes(arc)?, arc)?
+        assert_eq(a.engines[0].shr(4), 3)
+        cmd_extract(arc, "{root}/out{engine}")?
+        assert(same_file("{root}/img", "{root}/out{engine}/{root}/img")?)

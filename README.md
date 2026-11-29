@@ -18,6 +18,10 @@ same bytes. It is the larger program for comparing AIL with C and with 7-Zip.
 bench.sh corpus.txt                               # native build vs gzip/xz/zstd/7z
 ```
 
+Blocks compress and decode on every core. `-t N` with any command caps the
+threads at N (1 to 64; `AIL_THREADS=N` does the same); the archive's bytes do not
+depend on it.
+
 ## Archive format (`CLV6`)
 
 Fixed-width integers are little-endian; `varint` is unsigned LEB128 (at most 8 bytes).
@@ -39,9 +43,19 @@ index: packed with the codec; unpacked, one column after another:
        per entry: varint modified ms minus the previous entry's (zigzag: 2d, or -2d-1 when negative)
        per entry: varint newlines before the entry in its first block;  per entry: varint newlines in it
        per block: varint packed length;  per block: u32 CRC32 of the raw block
-       per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits executable filter (0 none, 1 x86-64, 2 ARM64)
-data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it
+       per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits filter
+       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved
+data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it;
+       a block with filter 3 starts with a descriptor byte: low 4 bits the filter (1 x86-64,
+       2 ARM64, 3 delta), high 4 bits the delta stride
 ```
+
+Filters run before the codec and are undone after it. The executable filters turn relative call
+targets into absolute ones; the filter is chosen from the block's content (calls whose target
+repeats), so data sections inside programs stay unfiltered and code inside tars is filtered (max
+keeps the file header's filter where there is one). The delta filter stores each byte as its
+difference from the byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or
+8) comes from the order-0 entropy of a sample, and the block keeps it only when it codes smaller.
 
 Columns put alike values together, so the index packs well: 20,000 tiny JSON files make an index
 of 0.97 MB in CLV5 and 22 KB in CLV6. The index is packed with the fast engine, or with lz when
@@ -105,6 +119,30 @@ so no earlier block is decoded.
 `clove_read` and `clove_grep`; tool errors carry the same `clove.usage` and `clove.format` rules.
 It keeps the last archive's parsed index and trailer, and reads them again only when the path, size
 or modified time changes.
+
+## In-place extraction (`x --in-place`)
+
+A zip or 7z archive must stay whole until the last file is out, so extracting needs the archive
+plus the whole output on disk. Clove's index is at the front and every block is independent, so
+`x --in-place ARCHIVE [DIR]` decodes from the last block backwards, a batch at a time: each block's
+bytes go into their files at their own offsets (a file first touched by its tail grows with zeros,
+sparse where the file system allows), the files the batch wrote are synced, and only then is the
+archive cut to the start of the batch's lowest block. The search trailer goes with the first cut;
+the archive is removed at the end. The spare space needed beyond the output is one batch of raw
+blocks (two per thread, 4 to 64; 8 MB for a fast archive at 4 threads), printed when it finishes.
+Extracting 60 MB of random data and 35 MB of text from a 68 MB archive peaked at 105 MB on disk in
+place, against 165 MB for `x` and a kept archive.
+
+Interruption is safe: a stopped run leaves an archive that ends exactly at a block's start, and
+`x --in-place` on it finishes the job with the blocks still whole (a batch written but not yet cut
+is written again with the same bytes). Link targets are kept in `ARCHIVE.clove-links` until the
+links are made at the end. The tree is the one `x` gives: the same bytes, links, modes and times.
+A partly consumed archive can only be finished this way: `t`, `x`, `read` and `grep` stop with
+`clove.format` and say so.
+
+The cost is one sync per file written (a file system has to put the bytes down before the archive
+gives up its copy): on the Linux cloud container `x --in-place` of 20,000 tiny files takes about
+5.5 s against 1.6 s for `x`; on one large file the two are within a quarter.
 
 ## Error rules
 
