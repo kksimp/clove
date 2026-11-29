@@ -85,3 +85,23 @@ fn noise(n int, seed int) List[u8]
     c := fast.compress(big, 8)
     assert(c.len() < big.len())
     assert_eq(fast.decompress(c, big.len()), big)
+
+## Records whose fields repeat at a few fixed distances, so the parse codes repeat matches
+## (rep0, and rep1 and rep2 as the strides alternate) between new bytes.
+@test fn roundtrips_repeat_distances()
+    for stride in [13, 29, 64]
+        mut d := List[u8]()
+        mut x := stride
+        while d.len() < 60000
+            x = (x * 1103515245 + 12345).bit_and(2147483647)
+            d.push(x.shr(16).bit_and(255).to_u8())
+            back := if (d.len() / 7) % 3
+                == 0 then stride else if (d.len() / 7) % 3
+                == 1 then stride * 2 else stride * 3
+            if d.len() > back * 3
+                at := d.len() - back
+                for j in 0..6
+                    d.push(d[at + j])
+        c := fast.compress(d, 8)
+        assert(c.len() < d.len())
+        assert_eq(fast.decompress(c, d.len()), d)

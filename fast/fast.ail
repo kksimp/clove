@@ -5,7 +5,7 @@
 ## table), and the literal/length symbols alternate between two independent states so the
 ## decoder runs two dependency chains. Extra bits live in a separate forward stream.
 ##
-## Block layout: VERSION byte (3 since CLV6); the normalised counts of the literal/length
+## Block layout: VERSION byte (3 since CLV6, 4 with repeat distances); the normalised counts of the literal/length
 ## alphabet, then of the distances, each as a used bit and, when used, per symbol a 4-bit
 ## bit length and the bits under the leading one, a zero followed by a 4-bit count of
 ## further zeros; padded to a byte; varint (LEB128) length M of the state stream; the state stream (M bytes: the three starting
@@ -13,15 +13,27 @@
 ## stream to the end of the block. The encoder walks the tokens backwards, so the decoder
 ## reads both streams forwards and ends with all three states at 0.
 ## Lengths 4..273 and distances 1..2^20: both are coded as a slot of two mantissa bits plus
-## an exponent, and the low bits raw.
+## an exponent, and the low bits raw (distance slots 0..41).
+## Repeat distances (VERSION 4): the coder keeps the last three distances r0, r1, r2 (1, 4, 8 at
+## the block start). A match whose distance is r0, r1 or r2 is coded as distance symbol 42, 43 or
+## 44 with no extra bits, any other as its slot. After a match with distance d: r0 leaves them as
+## they are; r1 swaps r0 and r1; r2 or a new distance shifts them, r0 = d, r1 = old r0, r2 = old r1.
 
 MINLEN := 4
 MAXLEN := 273
 WINDOW := 1048576
 NLIT := 289
-NDIST := 42
+NDIST := 45
 EOB := 256
-VERSION := 3
+VERSION := 4
+## Distance symbols 42, 43, 44 repeat the last, second and third distance (no extra bits).
+REP0 := 42
+REP_INIT0 := 1
+REP_INIT1 := 4
+REP_INIT2 := 8
+## A new match of MINLEN bytes is taken only nearer than FAR4.
+FAR4 := 16384
+FAR5 := 262144
 LL := 12
 TL := 4096
 LD := 10

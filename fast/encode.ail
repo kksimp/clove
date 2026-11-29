@@ -126,6 +126,8 @@ fn encode(tk Toks) List[u8]
     mut xo := List[u8]()
     mut xacc := 0
     mut xn := 0
+    # the repeat distances (fast.ail)
+    mut reps := [REP_INIT0, REP_INIT1, REP_INIT2]
     for i in 0..k
         t := toks[i]
         if t < 256
@@ -135,15 +137,32 @@ fn encode(tk Toks) List[u8]
             le := lt[t - 256]
             ls := le.bit_and(511)
             d := dists[i]
-            de := if d <= 1024 then dt[d] else dt[1025 + (d - 1).shr(8)]
-            dc := de.bit_and(63)
+            lk := le.shr(9).bit_and(15)
+            mut dc := REP0
+            mut v := le.shr(13)
+            mut nx := lk
+            if d == reps[0]
+                dc = REP0
+            elif d == reps[1]
+                dc = REP0 + 1
+                reps[1] = reps[0]
+                reps[0] = d
+            else
+                if d == reps[2]
+                    dc = REP0 + 2
+                else
+                    de := if d <= 1024 then dt[d] else dt[1025 + (d - 1).shr(8)]
+                    dc = de.bit_and(63)
+                    v += (d - de.shr(11)).shl(lk)
+                    nx += de.shr(6).bit_and(31)
+                reps[2] = reps[1]
+                reps[1] = reps[0]
+                reps[0] = d
             flit[ls] += 1
             fdist[dc] += 1
             ps.push(ls + (dc + 1).shl(9))
-            lk := le.shr(9).bit_and(15)
-            v := le.shr(13) + (d - de.shr(11)).shl(lk)
             xacc = xacc.bit_or(v.shl(xn))
-            xn += lk + de.shr(6).bit_and(31)
+            xn += nx
             if xn >= 32
                 xo.push(xacc.bit_and(255).to_u8())
                 xo.push(xacc.shr(8).bit_and(255).to_u8())

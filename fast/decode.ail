@@ -57,13 +57,19 @@ fn ltable(mut cnt List[int], nodist bool) List[int]
                 tab[u] = e + len_extra(lc).shl(28) + (MINLEN + len_base(lc)).shl(32)
     tab
 
-## Distance entries: base + nbits * 4096, extra-bit count (bits 16..23), base (bits 24 up).
+## Distance entries: base + nbits * 4096, extra-bit count (bits 16..23), base (bits 24 up);
+## a repeat symbol has REPD + its index (0..2) in bits 16..23 and base 0.
+REPD := 64
+
 fn dist_table(mut cnt List[int]) List[int]
     mut tab := dtable(mut cnt, LD)
     for u in 0..TD
         e := tab[u]
         dc := e.shr(16)
-        tab[u] = e.bit_and(65535) + dist_extra(dc).shl(16) + dist_base(dc).shl(24)
+        if dc >= REP0
+            tab[u] = e.bit_and(65535) + (REPD + dc - REP0).shl(16)
+        else
+            tab[u] = e.bit_and(65535) + dist_extra(dc).shl(16) + dist_base(dc).shl(24)
     tab
 
 ## k bits at bit position bp of src, zero past the end (the header only).
@@ -156,6 +162,8 @@ pub fn decompress(src List[u8], n int) List[u8]
     mut acc2 := 0
     mut nb2 := 0
     mut o := 0
+    # the repeat distances (fast.ail), in a list so the loop keeps its registers for the streams
+    mut reps := [REP_INIT0, REP_INIT1, REP_INIT2]
     while o < n
         # a literal/length symbol and a distance symbol take at most 22 bits
         if nb <= 24
@@ -202,9 +210,23 @@ pub fn decompress(src List[u8], n int) List[u8]
         acc = acc.shr(dbits)
         nb -= dbits
         dk := de.shr(16).bit_and(255)
-        dist := de.shr(24) + acc2.bit_and((1).shl(dk) - 1)
-        acc2 = acc2.shr(dk)
-        nb2 -= k + dk
+        mut dist := 0
+        if dk < REPD
+            dist = de.shr(24) + acc2.bit_and((1).shl(dk) - 1)
+            acc2 = acc2.shr(dk)
+            nb2 -= k + dk
+            reps[2] = reps[1]
+            reps[1] = reps[0]
+            reps[0] = dist
+        else
+            nb2 -= k
+            r := dk - REPD
+            dist = reps[r]
+            if r > 0
+                if r == 2
+                    reps[2] = reps[1]
+                reps[1] = reps[0]
+                reps[0] = dist
         if dist > o or o + ml > n
             return []
         copy_match(mut out, o - dist, o, ml)

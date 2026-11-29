@@ -76,6 +76,48 @@ fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int) 
         c = prev[c].to_int() - 1
     if best < MINLEN then 0 else best + bd.shl(9)
 
+## The longest match at `pos` against the repeat distances, as length + distance * 512;
+## the first of equal lengths wins (rep0 is cheapest). 0 when none reaches MINLEN.
+## A distance is measured only when the first 4 bytes match and it reaches no further back
+## than the block start.
+fn best_rep(w List[u32], pos int, n int, r0 int, r1 int, r2 int) int
+    if pos + MINLEN > n
+        return 0
+    wp := w[pos]
+    limit := MAXLEN.min(n - pos)
+    mut b := 0
+    mut bd := 0
+    if r0 <= pos and w[pos - r0] == wp
+        b = match_len(w, pos - r0, pos, limit)
+        bd = r0
+    if r1 <= pos and w[pos - r1] == wp
+        l1 := match_len(w, pos - r1, pos, limit)
+        if l1 > b
+            b = l1
+            bd = r1
+    if r2 <= pos and w[pos - r2] == wp
+        l2 := match_len(w, pos - r2, pos, limit)
+        if l2 > b
+            b = l2
+            bd = r2
+    b + bd.shl(9)
+
+## The rough cost in bytes of coding the distance of a match packed as `find` gives it
+## (none for no match): (bit length of the distance + 2) / 3, by comparisons.
+fn dist_cost(f int) int
+    d := f.shr(9)
+    if d < 64
+        return if d == 0 then 0 elif d < 8 then 1 else 2
+    if d < 4096
+        return if d < 512 then 3 else 4
+    if d < 32768 then 5 elif d < 262144 then 6 else 7
+
+## `f` from `find`, or 0 when it is a MINLEN match at distance FAR4 or more (it costs about
+## as much as the literals).
+fn near(f int) int
+    l := f.bit_and(511)
+    if (l == MINLEN and f.shr(9) >= FAR4) or (l == MINLEN + 1 and f.shr(9) >= FAR5) then 0 else f
+
 ## The parse of a block: `toks[i]` is a literal byte, or 256 + (length - MINLEN) with the
 ## match distance in `dists[i]` (0 beside a literal).
 struct Toks
@@ -108,9 +150,23 @@ fn parse_into(
     last := n - MINLEN
     mut misses := 0
     mut pos := 0
+    # the repeat distances, updated as the coder does (fast.ail)
+    mut r0 := REP_INIT0
+    mut r1 := REP_INIT1
+    mut r2 := REP_INIT2
     while pos < n
-        f := find(w, head, prev, pos, n, depth)
-        l := f.bit_and(511)
+        fr := find(w, head, prev, pos, n, depth)
+        mut f := near(fr)
+        mut l := f.bit_and(511)
+        # a match scores its length less the rough byte cost of a new distance (dist_cost);
+        # a repeat match costs no distance bits
+        mut sc := l - dist_cost(f)
+        # a repeat match of MINLEN or more is in the hash chain, so find saw a match too
+        rp := if fr == 0 then 0 else best_rep(w, pos, n, r0, r1, r2)
+        if rp != 0 and rp.bit_and(511) >= sc
+            f = rp
+            l = rp.bit_and(511)
+            sc = l
         if pos <= last
             h := hash4(w[pos].to_int())
             prev[pos] = head[h]
@@ -126,12 +182,18 @@ fn parse_into(
                 pos += 1
             continue
         misses = 0
-        # lazy: a longer match one byte later wins
+        # lazy: a better match one byte later wins
         mut ml := l
         mut md := f.shr(9)
         if pos + 1 < n and l < 32
-            f2 := find(w, head, prev, pos + 1, n, depth)
-            if f2.bit_and(511) > l + 1
+            fr2 := find(w, head, prev, pos + 1, n, depth)
+            mut f2 := near(fr2)
+            mut sc2 := f2.bit_and(511) - dist_cost(f2)
+            rp2 := if fr2 == 0 then 0 else best_rep(w, pos + 1, n, r0, r1, r2)
+            if rp2 != 0 and rp2.bit_and(511) >= sc2
+                f2 = rp2
+                sc2 = rp2.bit_and(511)
+            if f2 != 0 and sc2 > sc + 1
                 toks.push(d[pos].to_int())
                 dists.push(0)
                 pos += 1
@@ -143,6 +205,11 @@ fn parse_into(
                 md = f2.shr(9)
         toks.push(256 + ml - MINLEN)
         dists.push(md)
+        if md != r0
+            if md != r1
+                r2 = r1
+            r1 = r0
+            r0 = md
         end := (pos + ml).min(last + 1)
         for p in pos + 1..end
             h := hash4(w[p].to_int())
