@@ -57,7 +57,7 @@ USAGE := """
       x [--in-place] ARCHIVE [DIR]      extract into DIR (default .); --in-place gives the archive's
                                         space back as it goes (one batch of blocks spare) and removes it
       l [--json] ARCHIVE                list
-      t [--json] ARCHIVE                test every block
+      t ARCHIVE                         test every block
       read ARCHIVE FILE [--range A:B] [--out PATH]
                                         part of one file; only the blocks it needs are decoded
       grep [--json] [-i] [-a] [--max N] [--file NAME] ARCHIVE TEXT
@@ -65,6 +65,9 @@ USAGE := """
       describe [--json] ARCHIVE         files, kinds, line counts, engines, index size
       serve                             MCP server on stdin/stdout (tools clove_list, clove_describe, clove_read, clove_grep)
       bench FILE [-m fast|opt|max] [-b BLOCK_KB]   ratio, speed and round-trip check
+      --json, -q                        with a, c, x, d, t: one JSON summary (entries, bytes_in,
+                                        bytes_out, blocks, ms) instead of the per-file lines, or
+                                        nothing on success (-q wins over --json)
       -t N                              with any command: at most N threads (default every core,
                                         or AIL_THREADS); the archive's bytes are the same for any N
     """
