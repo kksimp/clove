@@ -92,11 +92,16 @@ so no earlier block is decoded.
 - **Lines.** A line ends at `\n`. One hit per line; `line` counts from 1 and comes from the newline counts,
   `offset` is the match's byte offset in the file. Lines longer than a block are cut at the block
   and its successor, and the text shown is at most 512 bytes around the match.
-- **Report.** `--json` gives `blocks` (total), `decoded` and `indexed`; `tools/bench-grep.sh`
+- **Report.** `--json` gives `blocks` (the blocks of the files searched, a block shared by several
+  files counted once per file), `decoded` (distinct blocks decoded: each block is decoded and scanned
+  once however many files share it, in batches read ahead, so a `--max` stop may count a few more
+  than it used) and `indexed`; `tools/bench-grep.sh`
   turns them into a table against extract + grep, with the index size.
 
 `serve` speaks MCP (JSON-RPC, one message per line) with tools `clove_list`, `clove_describe`,
 `clove_read` and `clove_grep`; tool errors carry the same `clove.usage` and `clove.format` rules.
+It keeps the last archive's parsed index and trailer, and reads them again only when the path, size
+or modified time changes.
 
 ## Error rules
 
