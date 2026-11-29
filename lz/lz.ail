@@ -646,13 +646,15 @@ fn Enc.emit(mut self, d List[u8], pos int, state int, mut reps List[int], code i
 fn step_state(s int, mut nr List[int], j int, at int, code int) int
     a := at * 4
     b := j * 4
-    if code == -1 or code == -2 or code == 0
+    if code < 1
         nr[a] = nr[b]
         nr[a + 1] = nr[b + 1]
         nr[a + 2] = nr[b + 2]
         nr[a + 3] = nr[b + 3]
         if code == -1
             return after_lit(s)
+        if code == -3
+            return after_rep(after_lit(s))
         if code == -2
             return after_short(s)
         return after_rep(s)
@@ -872,10 +874,11 @@ fn slot_fast(slt List[int], d int) int
 
 ## Level 9: for each window of up to OPT positions, the cheapest coding by the
 ## current prices (literals, one-byte repeats, the four repeat distances and every
-## length of every match the binary tree finds), found front to back, then coded.
-## A match of NICE bytes or more is taken as it is and ends the window. The
-## decoder is the same as for the other levels. Prices change only when the window
-## is coded, so the bit prices the parser asks for are tabled once per window.
+## length of every match the binary tree finds, and a literal followed by repeat 0
+## as one step), found front to back, then coded. A repeat or match of NICE bytes
+## or more is taken as it is and ends the window. The decoder is the same as for
+## the other levels. Prices change only when the window is coded, so the bit
+## prices the parser asks for are tabled once per window.
 fn compress_opt(d List[u8], depth int, skip int) List[u8]
     n := d.len()
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
@@ -1105,6 +1108,16 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                     ps,
                     base + tmat[ix],
                 )
+            # a literal then repeat 0 from the next byte, as one step (code -3)
+            if mb != cur and lim >= 3 and p0 > r0
+                q := p0 + 1
+                if d[p0 - r0] == d[q] and d[p0 - r0 + 1] == d[q + 1]
+                    l2 := 2 + match_len(d, p0 - r0 + 2, q + 2, lim - 3)
+                    p1 := q.bit_and(3)
+                    c := lc + trep[(after_lit(st) * 4 + p1) * 4] + lpr[p1 * MAXLEN + l2 - 2]
+                    if c < cost[at + 1 + l2]
+                        cost[at + 1 + l2] = c
+                        node[at + 1 + l2] = -512 + 1 + l2
             at += 1
         # walk back from the end of the window, then code the steps in order
         mut steps := List[int]()
@@ -1116,7 +1129,12 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
         while si >= 0
             tj := steps[si]
             l := node[tj].bit_and(511)
-            state = e.emit(d, pos + tj - l, state, mut reps, node[tj].shr(9) - 2, l)
+            code := node[tj].shr(9) - 2
+            if code == -3
+                state = e.emit(d, pos + tj - l, state, mut reps, -1, 1)
+                state = e.emit(d, pos + tj - l + 1, state, mut reps, 0, l - 1)
+            else
+                state = e.emit(d, pos + tj - l, state, mut reps, code, l)
             si -= 1
         pos += at
     for _ in 0..5
@@ -1361,18 +1379,23 @@ pub fn decompress(src List[u8], n int) List[u8]
             assert_eq(p_lit_m(p, lp, hb, 1024, LIT + 3 * 768, v, mb), p_lit(p, 48, v, mb, true))
 
 @test fn step_state_matches_rep_front_and_push()
-    for code in -2..9
-        mut reps := [11, 22, 33, 44]
-        mut nr := [0, 0, 0, 0, 11, 22, 33, 44, 0, 0, 0, 0]
-        mut s := 0
+    for code in -3..9
         for st in 0..12
-            s = if code
-                == -1 then after_lit(st) elif code
-                == -2 then after_short(st) elif code < 4 then after_rep(st) else after_match(st)
+            mut nr := [0, 0, 0, 0, 11, 22, 33, 44, 0, 0, 0, 0]
+            mut s := after_match(st)
+            if code == -1
+                s = after_lit(st)
+            elif code == -2
+                s = after_short(st)
+            elif code == -3
+                s = after_rep(after_lit(st))
+            elif code < 4
+                s = after_rep(st)
             assert_eq(step_state(st, mut nr, 1, 2, code), s)
-        if code >= 0 and code < 4
-            rep_front(mut reps, code)
-        elif code >= 4
-            rep_push(mut reps, code - 4)
-        for k in 0..4
-            assert_eq(nr[8 + k], reps[k])
+            mut want := [11, 22, 33, 44]
+            if code >= 0 and code < 4
+                rep_front(mut want, code)
+            elif code >= 4
+                rep_push(mut want, code - 4)
+            for k in 0..4
+                assert_eq(nr[8 + k], want[k])
