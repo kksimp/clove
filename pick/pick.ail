@@ -1,0 +1,65 @@
+## Engine choice per block for max mode (R6). cm, the max engine, costs about 2 CPU
+## seconds per MB both ways; fast costs about a twentieth of that to code and a
+## hundredth to decode. On data cm cannot model better than fast (already-compressed
+## media and the like that the probe lets through) cm buys next to nothing, so `code`
+## first codes a sample with fast: eight 16 KB slices spread over the block (as probe.ail).
+## When fast shrinks it by more than a tenth, cm runs alone (ordinary data, where cm gains
+## 20 to 75%). Otherwise cm codes the sample too, about 3% of cm's time on a 4 MB block.
+##
+## cm's gain over fast on the sample predicts its gain on the block. Measured on the
+## bench corpus (4 MB blocks), the sample overstates cm's size by up to 46% on text and
+## code (cm warms up over a block, and slices are cold), but by under 1% on blocks where
+## cm gains little; every block that cm codes 20% or more smaller than fast shows a sample
+## gain of 24% or more. So:
+## - sample gain under `tol` percent: the block is coded with fast alone;
+## - sample gain of SCREEN percent or more: with cm alone (as plain max does);
+## - in between: with both, keeping the smaller, so this band never costs bytes.
+## `tol` 0 never skips cm, so the archive is never bigger than plain max.
+## Integer arithmetic only: every machine makes the same choice and the same bytes.
+
+use cm
+use fast
+
+SLICE := 16384
+SLICES := 8
+## Sample gain (percent) from which cm runs alone. Under it the block is coded both ways.
+SCREEN := 10
+## Percent of the sample fast must code to (or more) before cm codes the sample too.
+FAST_GATE := 90
+
+## The sample: SLICES slices of SLICE bytes spread evenly over `d` (first and last
+## included); `d` is longer than SLICES * SLICE.
+pub fn sample(d List[u8]) List[u8]
+    n := d.len()
+    mut out := List[u8]()
+    for s in 0..SLICES
+        lo := (n - SLICE) * s / (SLICES - 1)
+        out.extend(d[lo..lo + SLICE])
+    out
+
+## `src` (already through its executable filter `kind`, which cm models) coded for max
+## mode, by the rule in the file comment with tolerance `tol` percent. `used` is set to
+## the engine of the bytes returned (1 cm, 4 fast).
+pub fn code(src List[u8], kind int, tol int, mut used int) List[u8]
+    used = 1
+    # Up to four samples' worth, the sample would cost about as much as the block.
+    if src.len() <= 4 * SLICE * SLICES
+        return cm.compress(src, kind)
+    s := sample(src)
+    fs := fast.compress(s, 8).len()
+    # fast shrinks the sample a lot: cm gains far more (every such corpus block, 20% or
+    # more), so cm runs alone with no cm sample, and ordinary blocks pay only fast's sample.
+    if fs * 100 < s.len() * FAST_GATE
+        return cm.compress(src, kind)
+    cs := cm.compress(s, kind).len()
+    if tol > 0 and cs * 100 >= fs * (100 - tol)
+        used = 4
+        return fast.compress(src, 8)
+    if cs * 100 < fs * (100 - SCREEN)
+        return cm.compress(src, kind)
+    m := cm.compress(src, kind)
+    f := fast.compress(src, 8)
+    if f.len() <= m.len()
+        used = 4
+        return f
+    m

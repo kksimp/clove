@@ -91,7 +91,13 @@ CRC covers the whole index, so a damaged archive gives `clove.format`, never a t
 Blocks (default 1 MB for fast, 4 MB for max) are independent, so `a`, `x`, `t` and `read` work one block per
 core with `par for`, reading only the bytes they need, and `read FILE --range A:B` decodes only the blocks it needs.
 A block of bytes that look incompressible (random, already compressed) is stored without going
-through an engine (`probe/probe.ail`). A symbolic link is stored as
+through an engine (`probe/probe.ail`). In max mode a block cm would code barely smaller
+than fast is coded with fast, which costs a twentieth of cm's time to compress and a hundredth
+to decode (`pick/pick.ail`): a sample of eight 16 KB slices is coded with both engines, and
+when cm's gain on it is under `--trade PCT` percent (default 1) the block goes to fast; from
+10% cm runs alone; in between both run and the smaller is kept. `--trade 0` never skips cm, so
+the archive is never bigger than plain max. The engine byte records the codec per block, so
+the reader needs nothing new. A symbolic link is stored as
 kind 2 with its target as its bytes. `x` writes every file first, then makes the links (so no
 file is ever written through one; a link that cannot be made is reported and skipped), then
 restores modes (the rwx bits only; set-id and sticky bits are dropped, as tar does for a user
