@@ -209,3 +209,10 @@ pub fn compress(d List[u8], depth int) List[u8]
         assert_eq(sum, (1).shl(l))
     one := norm([0, 9, 0], LD)
     assert_eq(one, [0, 1024, 0])
+
+## Compresses `d` at a speed level: 1 and 2 are the quick parses (parse.ail), 3 and above
+## `compress(d, 8)`. The block format is the same at every level.
+pub fn compress_level(d List[u8], level int) List[u8]
+    if level <= 2
+        return encode(parse_quick(d, level))
+    compress(d, 8)

@@ -43,7 +43,8 @@ for c in small tiny big.tar; do
   cmp -s "base-$c.clove" "new-$c.clove" || { echo "DIFFERENT archive: $c"; diffs=$((diffs+1)); }
   diff -rq "x-base-$c" "x-new-$c" >/dev/null || { echo "DIFFERENT extract: $c"; diffs=$((diffs+1)); }
   diff -rq "$c" "x-new-$c/$c" >/dev/null || { echo "DIFFERENT from the source: $c"; diffs=$((diffs+1)); }
-  sed "s/base-$c/A/" "grep-base-$c.json" >g1; sed "s/new-$c/A/" "grep-new-$c.json" >g2
+  # `decoded` may differ: it counts work, not results
+  sed "s/base-$c/A/; s/\"decoded\": [0-9]*//" "grep-base-$c.json" >g1; sed "s/new-$c/A/; s/\"decoded\": [0-9]*//" "grep-new-$c.json" >g2
   cmp -s g1 g2 || { echo "DIFFERENT grep output: $c"; diffs=$((diffs+1)); }
 done
 for m in lz max; do
