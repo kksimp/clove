@@ -209,28 +209,84 @@ fn push_seg(mut pl List[int], len int, c int)
 ## segments the content check leaves unfiltered: its machine-code contexts help them.
 fn plan(blk List[u8], engine int, hint int) List[int]
     n := blk.len()
-    mut pl := List[int]()
+    mut los := List[int]()
+    mut w0s := List[int]()
+    mut w1s := List[int]()
+    mut codes := List[int]()
     mut lo := 0
     while lo < n
         hi := (lo + SEG).min(n)
         w0 := lo + (hi - lo - WIN).max(0) / 2
         w1 := (w0 + WIN).min(hi)
         mut c := 0
-        if w1 - w0 < 4096 and pl.len() > 0
-            c = pl[pl.len() - 1]
+        if w1 - w0 < 4096 and codes.len() > 0
+            c = codes[codes.len() - 1]
         else
             k0 := exe.choose_window(blk, w0, w1)
             k := if k0 == 0 and engine == 1 then hint else k0
             c = if k == 1 then 4 else if k == 2 then 5 else 0
             if c == 0
-                st := filt.choose_window(blk, w0, w1, engine == 1)
+                st := filt.choose_window(blk, w0, w1, false)
                 c = if st > 0 then 3 + st.shl(4) else 0
-        push_seg(mut pl, hi - lo, c)
+        los.push(lo)
+        w0s.push(w0)
+        w1s.push(w1)
+        codes.push(c)
         lo = hi
+    # A delta run grows into neighbouring unfiltered segments whose window it does not
+    # hurt (filt.keeps): one window alone is a noisy judge, and quiet stretches or
+    # silence would otherwise cut a run in pieces.
+    m := codes.len()
+    for j in 1..m
+        pc := codes[j - 1]
+        if codes[j] == 0 and pc.bit_and(15) == 3 and filt.keeps(blk, w0s[j], w1s[j], pc.shr(4))
+            codes[j] = pc
+    mut j := m - 2
+    while j >= 0
+        nc := codes[j + 1]
+        if codes[j] == 0 and nc.bit_and(15) == 3 and filt.keeps(blk, w0s[j], w1s[j], nc.shr(4))
+            codes[j] = nc
+        j -= 1
+    mut pl := List[int]()
+    for q in 0..m
+        hi := if q + 1 < m then los[q + 1] else n
+        push_seg(mut pl, hi - los[q], codes[q])
     pl
 
-## Drops the delta segments that lose the quick trial (delta_wins) for an lz engine.
+## For cm: drops delta runs whose sample repeats much (filt.repetitive): cm's order-n
+## contexts already model that data, so coding the block twice would buy nothing.
+fn cm_runs(blk List[u8], pl List[int]) List[int]
+    mut out := List[int]()
+    mut lo := 0
+    for j in 0..pl.len() / 2
+        len := pl[2 * j]
+        c := pl[2 * j + 1]
+        keep := c.bit_and(15) != 3 or not filt.repetitive(blk[lo..lo + len])
+        push_seg(mut out, len, if keep then c else 0)
+        lo += len
+    out
+
+## Drops the delta segments that lose the quick trial (delta_wins) for an lz engine. When
+## delta runs remain beside other data, the whole block is tried too (whole_trial): a
+## run can win alone yet lose the matches it had with the rest of the block (font
+## tables: opt 2.7% bigger without this).
 fn trial(blk List[u8], pl List[int], engine int) List[int]
+    p1 := run_trial(blk, pl, engine)
+    # fast codes both ways itself in pack: there the trial would be the real thing
+    if not has_delta(p1) or p1.len() == 2 or engine == 4
+        return p1
+    whole_trial(blk, p1)
+
+## The whole block with and without the plan's delta runs, coded by the fast engine
+## (about a tenth of opt's time, and it ranks the two like opt on the bench blocks);
+## the delta runs stay when they win by TRIAL_PCT.
+fn whole_trial(blk List[u8], p1 List[int]) List[int]
+    p2 := no_delta(p1)
+    ca := fast.compress(apply(blk, p2, true), 8).len()
+    cb := fast.compress(apply(blk, p1, true), 8).len()
+    if cb * 100 < ca * TRIAL_PCT then p1 else p2
+
+fn run_trial(blk List[u8], pl List[int], engine int) List[int]
     mut out := List[int]()
     mut lo := 0
     for j in 0..pl.len() / 2
@@ -292,56 +348,70 @@ fn apply(blk List[u8], pl List[int], enc bool) List[u8]
         lo += len
     out
 
-## The payload of a block with filter 3: the plan (varint segment count, then per
-## segment a varint length and the code byte), then the coded bytes.
+## The payload of a block with filter 3: the plan, then the coded bytes. One segment
+## covering the block is its code byte alone (never 0); otherwise a 0 byte, a varint
+## segment count, and per segment a varint length and the code byte.
 fn with_plan(pl List[int], c List[u8]) List[u8]
     mut h := List[int]()
-    uv(mut h, pl.len() / 2)
-    for j in 0..pl.len() / 2
-        uv(mut h, pl[2 * j])
-        h.push(pl[2 * j + 1])
+    if pl.len() == 2
+        h.push(pl[1])
+    else
+        h.push(0)
+        uv(mut h, pl.len() / 2)
+        for j in 0..pl.len() / 2
+            uv(mut h, pl[2 * j])
+            h.push(pl[2 * j + 1])
     mut out := [x.to_u8() for x in h]
     out.extend(c)
     out
+
+fn valid_code(c int) bool
+    c == 0 or (c.bit_and(15) == 3 and c.shr(4) > 0) or c == 4 or c == 5
+
+## Reads a varint of `w` at `p` into r[0] and the next position into r[1]; r[1] is -1
+## when it is damaged.
+fn rvl(w List[u8], p int) List[int]
+    mut v := 0
+    mut sh := 0
+    mut q := p
+    while true
+        if q >= w.len() or sh > 49
+            return [0, -1]
+        b := w[q].to_int()
+        q += 1
+        v += b.bit_and(127).shl(sh)
+        sh += 7
+        if b < 128
+            return [v, q]
+    [0, -1]
 
 ## Reads a plan from the front of a payload: the plan, then the header length last.
 ## Any damage (a bad varint, an unknown code, lengths that do not sum to `n`) gives an
 ## empty list, and the block fails its checks.
 fn read_plan(w List[u8], n int) List[int]
+    if w.len() == 0
+        return []
+    c0 := w[0].to_int()
+    if c0 != 0
+        return if valid_code(c0) then [n, c0, 1] else []
+    r := rvl(w, 1)
+    count := r[0]
+    mut p := r[1]
+    if p < 0 or count < 2 or count > n
+        return []
     mut pl := List[int]()
-    mut p := 0
     mut total := 0
-    # count, then length and code per segment
-    mut need := 1
-    mut got := 0
-    while got < need
-        mut v := 0
-        mut sh := 0
-        mut done := false
-        while not done
-            if p >= w.len() or sh > 49
-                return []
-            b := w[p].to_int()
-            p += 1
-            v += b.bit_and(127).shl(sh)
-            sh += 7
-            done = b < 128
-        if got == 0
-            need = 1 + v
-            if v < 1 or v > n
-                return []
-        else
-            if p >= w.len()
-                return []
-            c := w[p].to_int()
-            p += 1
-            id := c.bit_and(15)
-            if not (c == 0 or (id == 3 and c.shr(4) > 0) or c == 4 or c == 5) or v < 1
-                return []
-            pl.push(v)
-            pl.push(c)
-            total += v
-        got += 1
+    for _ in 0..count
+        q := rvl(w, p)
+        if q[1] < 0 or q[1] >= w.len() or q[0] < 1
+            return []
+        c := w[q[1]].to_int()
+        if not valid_code(c)
+            return []
+        pl.push(q[0])
+        pl.push(c)
+        total += q[0]
+        p = q[1] + 1
     if total != n
         return []
     pl.push(p)
@@ -371,10 +441,17 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
             # Filters are chosen per segment from content (plan). lz engines settle each
-            # delta segment with a quick trial and code the block once; cm codes it with
-            # and without its delta segments and keeps the smaller.
+            # delta run with a quick trial and code the block once; cm (and fast, on a block
+            # with delta beside other data) codes it with and without its delta runs.
             pl0 := plan(blk, engine, hint)
-            pl := if engine != 1 then trial(blk, pl0, engine) else pl0
+            # cm: runs that repeat much are dropped, and a block with delta beside other
+            # data takes the whole-block trial before cm codes it both ways.
+            pc := if engine == 1 then cm_runs(blk, pl0) else pl0
+            pl := if engine != 1 then trial(
+                blk,
+                pl0,
+                engine,
+            ) else if has_delta(pc) and pc.len() > 2 then whole_trial(blk, pc) else pc
             f := has_filter(pl)
             kind := cm_kind(pl)
             parts[i] = blk
@@ -403,7 +480,9 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
                     parts[i] = w
                     filts[i] = if f then 3 else 0
                     codecs[i] = codec_of(used)
-                if engine == 1 and blk.len() >= SMALL_BLOCK and has_delta(pl)
+                # cm, and fast on a block with delta beside other data, code it both ways.
+                both := engine == 1 or (engine == 4 and pl.len() > 2)
+                if both and blk.len() >= SMALL_BLOCK and has_delta(pl)
                     p2 := no_delta(pl)
                     f2 := has_filter(p2)
                     c2 := code(
@@ -2558,7 +2637,12 @@ fn calls(n int, seed int) List[u8]
     assert_eq(w[r[6]].to_int(), 9)
     assert_eq(read_plan(w, 135637).len(), 0)
     assert_eq(read_plan(w[0..3], 135636).len(), 0)
-    assert_eq(read_plan([(1).to_u8(), (5).to_u8(), (7).to_u8()], 5).len(), 0)
+    assert_eq(read_plan([(0).to_u8(), (1).to_u8(), (5).to_u8(), (4).to_u8()], 5).len(), 0)
+    assert_eq(read_plan([(7).to_u8()], 5).len(), 0)
+    # one segment: the code byte alone
+    one := with_plan([5000, 51], [(9).to_u8()])
+    assert_eq(one.len(), 2)
+    assert_eq(read_plan(one, 5000), [5000, 51, 1])
 
 @needs(fs) @test fn mixed_blocks_round_trip_in_every_engine()
     root := "{TEST_DIR}/mixed"
