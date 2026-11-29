@@ -172,30 +172,34 @@ fn rep_push(mut reps List[int], d int)
     reps[1] = reps[0]
     reps[0] = d
 
+## Here and in ins, find and the level 1 to 6 loop, `wrapping_*` marks arithmetic
+## that can't overflow: positions and lengths are under 2^31, v under 2^32 and the
+## multiplier under 2^30.
 fn hash4(d List[u8], pos int) int
-    v := d[pos].to_int()
-        + d[pos + 1].to_int().shl(8)
-        + d[pos + 2].to_int().shl(16)
-        + d[pos + 3].to_int().shl(24)
-    (v * 789008181).shr(20).bit_and(HMASK)
+    v := d[pos]
+        .to_int()
+        .wrapping_add(d[pos.wrapping_add(1)].to_int().shl(8))
+        .wrapping_add(d[pos.wrapping_add(2)].to_int().shl(16))
+        .wrapping_add(d[pos.wrapping_add(3)].to_int().shl(24))
+    v.wrapping_mul(789008181).shr(20).bit_and(HMASK)
 
 fn ins(mut head List[u32], mut prev List[u32], d List[u8], pos int, n int)
-    if pos + MINLEN <= n
+    if pos.wrapping_add(MINLEN) <= n
         h := hash4(d, pos)
         prev[pos] = head[h]
-        head[h] = (pos + 1).to_u32()
+        head[h] = pos.wrapping_add(1).to_u32()
 
 ## The match length at `a` and `b` from `l` bytes already known equal, up to `limit`.
 fn match_from(d List[u8], a int, b int, l int, limit int) int
     mut k := l
-    while k < limit and d[a + k] == d[b + k]
-        k += 1
+    while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
+        k = k.wrapping_add(1)
     k
 
 fn match_len(d List[u8], a int, b int, limit int) int
     mut k := 0
-    while k < limit and d[a + k] == d[b + k]
-        k += 1
+    while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
+        k = k.wrapping_add(1)
     k
 
 ## The longest earlier match for `pos` of at least `minl` bytes, packed as
@@ -214,21 +218,21 @@ fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, m
     mut pd := 0
     mut cand := head[hash4(d, pos)].to_int()
     mut tries := depth
-    mut want := d[pos + best]
+    mut want := d[pos.wrapping_add(best)]
     while cand > 0 and tries > 0
-        c := cand - 1
-        if d[c + best] == want
+        c := cand.wrapping_sub(1)
+        if d[c.wrapping_add(best)] == want
             l := match_len(d, c, pos, limit)
             if l > best
                 pl = best
                 pd = bd
                 best = l
-                bd = pos - c - 1
+                bd = pos.wrapping_sub(c).wrapping_sub(1)
                 if l >= limit
                     break
-                want = d[pos + best]
+                want = d[pos.wrapping_add(best)]
         cand = prev[c].to_int()
-        tries -= 1
+        tries = tries.wrapping_sub(1)
     if best < minl
         return 0
     if pl + 1 == best and pl >= minl and bd.shr(7) > pd
@@ -243,13 +247,13 @@ fn find_rep(d List[u8], reps List[int], pos int, limit int) int
         return 0
     mut k := 0
     while k < 4
-        r := pos - reps[k] - 1
+        r := pos.wrapping_sub(reps[k]).wrapping_sub(1)
         # a repeat needs 2 bytes: most positions fail the first two compares
-        if r >= 0 and d[r] == d[pos] and d[r + 1] == d[pos + 1]
+        if r >= 0 and d[r] == d[pos] and d[r.wrapping_add(1)] == d[pos.wrapping_add(1)]
             l := match_from(d, r, pos, 2, limit)
-            if l * 4 > out
-                out = l * 4 + k
-        k += 1
+            if l.shl(2) > out
+                out = l.shl(2).wrapping_add(k)
+        k = k.wrapping_add(1)
     out
 
 ## The bit length of v >= 0 (0 for 0).
@@ -360,7 +364,7 @@ pub fn compress(d List[u8], level int) List[u8]
     while pos < n
         while nxt < pos
             ins(mut head, mut prev, d, nxt, n)
-            nxt += 1
+            nxt = nxt.wrapping_add(1)
         mut t := -1
         # after a long run of literals, search every 2nd and then every 4th position
         if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
@@ -383,7 +387,7 @@ pub fn compress(d List[u8], level int) List[u8]
             step += 1
             while nxt < p
                 ins(mut head, mut prev, d, nxt, n)
-                nxt += 1
+                nxt = nxt.wrapping_add(1)
             t2 := best_at(
                 d,
                 prev,
