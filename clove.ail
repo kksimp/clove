@@ -531,14 +531,24 @@ fn Writer.flush(mut self, last bool) ! fs.IoError
 
 ## Appends one piece of a file whose executable kind is `kind`; returns its newlines.
 fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
+    # Walk the piece one block-aligned run at a time: a run that starts a block pushes
+    # that block's kind and restarts the block's newline count.
+    n := piece.len()
     mut nl := 0
-    for i in 0..piece.len()
-        if (self.pos + i) % self.bsize == 0
+    mut i := 0
+    while i < n
+        at := (self.pos + i) % self.bsize
+        if at == 0
             self.kinds.push(kind)
             self.nl_run = 0
-        if piece[i] == 10
-            nl += 1
-            self.nl_run += 1
+        stop := (i + self.bsize - at).min(n)
+        mut c := 0
+        for j in i..stop
+            if piece[j] == 10
+                c += 1
+        nl += c
+        self.nl_run += c
+        i = stop
     self.buf.extend(piece.to_list())
     self.pos += piece.len()
     if self.buf.len() >= BATCH * self.bsize
@@ -597,7 +607,17 @@ fn cmd_add(
         ents.push(f)
     w.flush(true)?
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
-    fs.append_bytes(archive, fs.read_bytes(tmp)?)?
+    # Copy the packed blocks after the header a batch at a time, so memory does not grow
+    # with the archive.
+    step := BATCH * bsize
+    tsize := fs.metadata(tmp)?.size
+    mut at := 0
+    while at < tsize
+        chunk := fs.read_range(tmp, at, step.min(tsize - at))?
+        if chunk.len() == 0
+            return Usage(text: "{tmp} shrank while being copied")
+        fs.append_bytes(archive, chunk)?
+        at += chunk.len()
     fs.append_bytes(archive, to_bytes(search.trailer(w.index)))?
     fs.remove(tmp)?
     print("{ents.len()} entries, {w.pos} -> {fs.metadata(archive)?.size} bytes")
@@ -610,6 +630,7 @@ fn dest_of(dir str, name str) str
 fn spill(a Archive, i int, blk List[u8], dir str, fi0 int) int ! fs.IoError
     bs := i * a.bsize
     be := bs + blk.len()
+    whole := bytes.from_list(blk)
     mut fi := fi0
     mut k := fi
     while k < a.files.len() and a.files[k].off < be
@@ -617,7 +638,7 @@ fn spill(a Archive, i int, blk List[u8], dir str, fi0 int) int ! fs.IoError
         if f.kind == 0 and f.size > 0 and f.off + f.size > bs
             lo := f.off.max(bs)
             hi := (f.off + f.size).min(be)
-            piece := bytes.from_list(blk[lo - bs..hi - bs])
+            piece := if lo == bs and hi == be then whole else whole[lo - bs..hi - bs]
             dest := dest_of(dir, f.name)
             if lo == f.off
                 fs.write_bytes(dest, piece)?
@@ -633,14 +654,22 @@ fn cmd_extract(archive str, dir str) ! CloveError | fs.IoError
     for f in a.files
         if not safe(f.name)
             return Bad(why: "unsafe name {f.name}")
+    # Each directory is made once: `make_dir` tries every parent of its path, so calling
+    # it for each file's parent cost several system calls per file.
+    mut made := Set[str]()
     for f in a.files
         dest := dest_of(dir, f.name)
         if f.kind == 1
-            fs.make_dir(dest)?
+            if not made.contains(dest)
+                fs.make_dir(dest)?
+                made.add(dest)
         else
             parts := dest.split("/")
             if parts.len() > 1
-                fs.make_dir(parts[0..parts.len() - 1].join("/"))?
+                parent := parts[0..parts.len() - 1].join("/")
+                if not made.contains(parent)
+                    fs.make_dir(parent)?
+                    made.add(parent)
             if f.size == 0
                 fs.write_bytes(dest, b"")?
     mut fi := 0
