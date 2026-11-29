@@ -70,13 +70,19 @@ fn ltable(cnt List[int], nodist bool) List[int]
         sym += 1
     dtable(cnt, LL, add)
 
-## Distance entries: base + nbits * 4096, extra-bit count (bits 16..23), base (bits 24 up).
+## Distance entries: base + nbits * 4096, extra-bit count (bits 16..23), base (bits 24 up);
+## a repeat symbol has REPD + its index (0..2) in bits 16..23 and base 0.
 ## The per-symbol part is set for each slot dc here.
+REPD := 64
+
 fn dist_table(cnt List[int]) List[int]
     mut add := List[int]()
     mut dc := 0
     while dc < NDIST
-        add.push(dist_extra(dc).shl(16) + dist_base(dc).shl(24))
+        if dc >= REP0
+            add.push((REPD + dc - REP0).shl(16))
+        else
+            add.push(dist_extra(dc).shl(16) + dist_base(dc).shl(24))
         dc += 1
     dtable(cnt, LD, add)
 
@@ -175,13 +181,18 @@ pub fn decompress(src List[u8], n int) List[u8]
     mut acc2 := 0
     mut nb2 := 0
     mut o := 0
+    # the repeat distances (fast.ail), in a list so the loop keeps its registers for the streams
+    mut reps := [REP_INIT0, REP_INIT1, REP_INIT2]
+    # Wrapping operations in this loop (the values of `+ -` without an overflow test
+    # each): o, p, p2 and ml are below 2^32, nb and nb2 within -2^7..2^7, a refill word and
+    # the table fields below 2^32, a shift under 64: no sum or difference nears 2^63.
     while o < n
         # a literal/length symbol and a distance symbol take at most 22 bits
         if nb <= 24
-            if p + 4 <= mend
-                acc = acc.bit_or((src[p].to_int() + src[p + 1].to_int().shl(8) + src[p + 2].to_int().shl(16) + src[p + 3].to_int().shl(24)).shl(nb))
-                p += 4
-                nb += 32
+            if p.wrapping_add(4) <= mend
+                acc = acc.bit_or(src[p].to_int().wrapping_add(src[p.wrapping_add(1)].to_int().shl(8)).wrapping_add(src[p.wrapping_add(2)].to_int().shl(16)).wrapping_add(src[p.wrapping_add(3)].to_int().shl(24)).shl(nb))
+                p = p.wrapping_add(4)
+                nb = nb.wrapping_add(32)
             else
                 while nb <= 48
                     if p < mend
@@ -191,21 +202,21 @@ pub fn decompress(src List[u8], n int) List[u8]
         e := lt[s0]
         bits := e.shr(12).bit_and(15)
         s0 = s1
-        s1 = e.bit_and(4095) + acc.bit_and((1).shl(bits) - 1)
+        s1 = e.bit_and(4095).wrapping_add(acc.bit_and((1).shl(bits).wrapping_sub(1)))
         acc = acc.shr(bits)
-        nb -= bits
+        nb = nb.wrapping_sub(bits)
         if e < 16777216
             out[o] = e.shr(16).to_u8()
-            o += 1
+            o = o.wrapping_add(1)
             continue
         if e.bit_and(BAD) != 0
             return []
         # extra bits: up to 6 for a length and 19 for a distance
         if nb2 <= 24
-            if p2 + 4 <= end
-                acc2 = acc2.bit_or((src[p2].to_int() + src[p2 + 1].to_int().shl(8) + src[p2 + 2].to_int().shl(16) + src[p2 + 3].to_int().shl(24)).shl(nb2))
-                p2 += 4
-                nb2 += 32
+            if p2.wrapping_add(4) <= end
+                acc2 = acc2.bit_or(src[p2].to_int().wrapping_add(src[p2.wrapping_add(1)].to_int().shl(8)).wrapping_add(src[p2.wrapping_add(2)].to_int().shl(16)).wrapping_add(src[p2.wrapping_add(3)].to_int().shl(24)).shl(nb2))
+                p2 = p2.wrapping_add(4)
+                nb2 = nb2.wrapping_add(32)
             else
                 while nb2 <= 32
                     if p2 < end
@@ -213,21 +224,35 @@ pub fn decompress(src List[u8], n int) List[u8]
                         p2 += 1
                     nb2 += 8
         k := e.shr(28).bit_and(15)
-        ml := e.shr(32) + acc2.bit_and((1).shl(k) - 1)
+        ml := e.shr(32).wrapping_add(acc2.bit_and((1).shl(k).wrapping_sub(1)))
         acc2 = acc2.shr(k)
         de := dt[sd]
         dbits := de.shr(12).bit_and(15)
-        sd = de.bit_and(4095) + acc.bit_and((1).shl(dbits) - 1)
+        sd = de.bit_and(4095).wrapping_add(acc.bit_and((1).shl(dbits).wrapping_sub(1)))
         acc = acc.shr(dbits)
-        nb -= dbits
+        nb = nb.wrapping_sub(dbits)
         dk := de.shr(16).bit_and(255)
-        dist := de.shr(24) + acc2.bit_and((1).shl(dk) - 1)
-        acc2 = acc2.shr(dk)
-        nb2 -= k + dk
-        if dist > o or o + ml > n
+        mut dist := 0
+        if dk < REPD
+            dist = de.shr(24).wrapping_add(acc2.bit_and((1).shl(dk).wrapping_sub(1)))
+            acc2 = acc2.shr(dk)
+            nb2 = nb2.wrapping_sub(k.wrapping_add(dk))
+            reps[2] = reps[1]
+            reps[1] = reps[0]
+            reps[0] = dist
+        else
+            nb2 = nb2.wrapping_sub(k)
+            r := dk.wrapping_sub(REPD)
+            dist = reps[r]
+            if r > 0
+                if r == 2
+                    reps[2] = reps[1]
+                reps[1] = reps[0]
+                reps[0] = dist
+        if dist > o or o.wrapping_add(ml) > n
             return []
-        copy_match(mut out, o - dist, o, ml)
-        o += ml
+        copy_match(mut out, o.wrapping_sub(dist), o, ml)
+        o = o.wrapping_add(ml)
     if o != n or s0 != 0 or s1 != 0 or sd != 0
         return []
     out
