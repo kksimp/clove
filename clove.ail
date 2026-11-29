@@ -159,6 +159,7 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
     # Locals, not `od.0` in the loop: a field access there makes `par for` run in order (conc.par.13).
     odepth := od.0
     oskip := od.1
+    alone := data.len() < SMALL_BLOCK
     mut parts := [List[u8]() for _ in 0..nb]
     mut crcs := [0 for _ in 0..nb]
     mut codecs := [0 for _ in 0..nb]
@@ -182,18 +183,21 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
                 mut c := src
                 mut used := engine
                 if blk.len() < SMALL_BLOCK
-                    # A small block (a small input, or the stream's tail) tries every engine
-                    # and keeps the smallest; the engine byte is per block.
+                    # A small block (a small input, or the stream's tail) tries fast and opt,
+                    # and cm when it is alone, and keeps the smallest; the engine byte is per block.
                     c = fast.compress(src, 8)
                     used = 4
                     l := lz.compress_tuned(src, odepth, oskip)
                     if l.len() < c.len()
                         c = l
                         used = 3
-                    m := cm.compress(src, kind)
-                    if m.len() < c.len()
-                        c = m
-                        used = 1
+                    if alone
+                        # cm's model tables cost about 150 MB, so it is tried only when this
+                        # block is all the data (a small input), not on a long stream's tail.
+                        m := cm.compress(src, kind)
+                        if m.len() < c.len()
+                            c = m
+                            used = 1
                 elif engine == 1
                     c = cm.compress(src, kind)
                 elif engine == 4
@@ -901,11 +905,13 @@ fn cmd_add(
                 whole := w.buf.len() == 0 and it.size - done >= w.batch()
                 want := if whole then w.batch() else bsize.min(w.room())
                 # The bytes the dedup check read already are not read again.
-                piece := if done < pre.len() then pre[done..(done + want).min(pre.len())] else fs.read_range(
-                    it.path,
-                    done,
-                    want,
-                )?
+                piece := if done == 0
+                    and want >= pre.len()
+                    and pre.len() == it.size then pre else if done < pre.len() then pre[done..(done + want).min(pre.len())] else fs.read_range(
+                        it.path,
+                        done,
+                        want,
+                    )?
                 if piece.len() == 0
                     return Usage(text: "{it.path} shrank while being read")
                 if done == 0
