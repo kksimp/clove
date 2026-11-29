@@ -203,8 +203,9 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
         par for i in first..last
             s := i * bsize
             e := (s + bsize).min(data.len())
-            raw := data[s..e]
-            blk := raw.to_list()
+            # A comprehension, not `data[s..e].to_list()`: at the AIL pin `to_list` also
+            # allocates 8 bytes per element (8 MB of garbage per 1 MB block).
+            blk := [data[k] for k in s..e]
             # The executable filter comes from the block's content: data sections of programs
             # code smaller unfiltered (lib opt 2.8%). cm keeps the file header's filter where
             # there is one, since its machine-code contexts help those blocks (lib max 2%).
@@ -274,8 +275,8 @@ fn decode(
     # constructor calls, and no method that changes a captured value; anything else runs
     # the loop on one core.
     par for i in first..last
-        part := data[offs[i] - base..offs[i] - base + clens[i]]
-        comp := part.to_list()
+        # A comprehension, not a slice and `to_list`: see `pack`.
+        comp := [data[k] for k in offs[i] - base..offs[i] - base + clens[i]]
         kind := engines[i].shr(4).bit_and(3)
         codec := engines[i].bit_and(15)
         raw := if codec == 0 then comp else unpack(comp, rawlens[i], codec, kind)
@@ -445,7 +446,7 @@ fn parse_head(b bytes, path str) Head ! CloveError
 fn index_body(b bytes, h Head) bytes ! CloveError
     if h.dstart > b.len()
         return Bad(why: "truncated at byte {b.len()}: the index ends at {h.dstart}")
-    packed := b[h.pstart..h.dstart].to_list()
+    packed := [b[k] for k in h.pstart..h.dstart]
     mut raw := packed
     if h.codec == 2
         raw = lz.decompress(packed, h.rawlen)
@@ -608,6 +609,12 @@ fn index_raw(files List[FileEnt], clens List[int], crcs List[int], engines List[
     h.extend(engines)
     h
 
+## The bytes of `b` as a list. At the AIL pin `b.to_list()` also allocates 8 bytes per
+## element, and a copy of its result (`mut xs := b.to_list()`) keeps that width; a
+## comprehension's list is one byte per element.
+fn byte_list(b bytes) List[u8]
+    [b[k] for k in 0..b.len()]
+
 fn header_bytes(
     bsize int,
     total int,
@@ -616,7 +623,7 @@ fn header_bytes(
     crcs List[int],
     engines List[int],
 ) bytes
-    raw := to_bytes(index_raw(files, clens, crcs, engines)).to_list()
+    raw := byte_list(to_bytes(index_raw(files, clens, crcs, engines)))
     mut body := raw
     mut codec := 0
     if raw.len() >= 64
@@ -638,7 +645,7 @@ fn header_bytes(
     uv(mut h, body.len())
     h.push(codec)
     put(mut h, crc.crc32(raw), 4)
-    mut out := to_bytes(h).to_list()
+    mut out := byte_list(to_bytes(h))
     out.extend(body)
     bytes.from_list(out)
 

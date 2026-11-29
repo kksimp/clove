@@ -1354,11 +1354,7 @@ fn Dec.dist(mut self, l int) int
 ## `n` zero bytes. A filling comprehension costs 10 instructions a byte; doubling with
 ## `extend` copies a word at a time.
 fn zeros(n int) List[u8]
-    mut z := [(0).to_u8() for _ in 0..n.min(256)]
-    while z.len() < n
-        k := (n - z.len()).min(z.len())
-        z.extend(z[0..k])
-    z
+    [(0).to_u8() for _ in 0..n]
 
 ## Decodes `n` bytes from a block made by `compress`. A damaged block gives
 ## an empty list (the caller checks the length and the CRC).
