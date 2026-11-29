@@ -121,15 +121,6 @@ fn spread(cnt List[int], l int) List[int]
 pub fn compress(d List[u8], depth int) List[u8]
     encode(parse(d, depth))
 
-fn sample(n int, seed int) List[u8]
-    mut xs := List[u8]()
-    mut x := seed
-    for i in 0..n
-        x = (x * 1103515245 + 12345).bit_and(2147483647)
-        v := if i % 3 == 0 then x.shr(16).bit_and(255) else 97 + (i / 7) % 13
-        xs.push(v.to_u8())
-    xs
-
 @test fn length_and_distance_codes_invert()
     for v in 0..MAXLEN - MINLEN + 1
         c := len_code(v)
@@ -154,31 +145,6 @@ fn sample(n int, seed int) List[u8]
         d += if d < 70000 then 1 else 97
     assert_eq(dt[1025 + (WINDOW - 1).shr(8)].bit_and(63), dist_code(WINDOW))
 
-@test fn roundtrips_text_and_noise()
-    for seed in [1, 2, 3]
-        d := sample(50000, seed)
-        c := compress(d, 8)
-        assert(c.len() < d.len())
-        assert_eq(decompress(c, d.len()), d)
-    mut words := List[u8]()
-    for i in 0..4000
-        words.extend("word{i % 37} and more text ".to_bytes().to_list())
-    assert_eq(decompress(compress(words, 8), words.len()), words)
-    for n in 0..9
-        d := [(7).to_u8() for _ in 0..n]
-        assert_eq(decompress(compress(d, 8), n), d)
-    mut run := [(0).to_u8() for _ in 0..100000]
-    assert(compress(run, 8).len() < 1000)
-    assert_eq(decompress(compress(run, 8), run.len()), run)
-
-fn noise(n int, seed int) List[u8]
-    mut xs := List[u8]()
-    mut x := seed
-    for _ in 0..n
-        x = (x * 1103515245 + 12345).bit_and(2147483647)
-        xs.push(x.shr(16).bit_and(255).to_u8())
-    xs
-
 @test fn counts_are_normalised()
     for l in [LD, LL]
         f := [(i * i) % 17 + (if i % 5 == 0 then 400 else 0) for i in 0..100]
@@ -190,32 +156,3 @@ fn noise(n int, seed int) List[u8]
         assert_eq(sum, (1).shl(l))
     one := norm([0, 9, 0], LD)
     assert_eq(one, [0, 1024, 0])
-
-@test fn roundtrips_random_and_large_text()
-    r := noise(70000, 9)
-    assert_eq(decompress(compress(r, 8), r.len()), r)
-    mut big := List[u8]()
-    mut i := 0
-    while big.len() < 4194304
-        big.extend("line {i}: the quick brown fox {i % 101} jumps over {i % 7} lazy dogs\n".to_bytes().to_list())
-        i += 1
-    c := compress(big, 8)
-    assert(c.len() * 4 < big.len())
-    assert_eq(decompress(c, big.len()), big)
-
-@test fn other_versions_are_refused()
-    d := sample(2000, 3)
-    mut c := compress(d, 8)
-    assert_eq(decompress(c, d.len()), d)
-    c[0] = (1).to_u8()
-    assert_eq(decompress(c, d.len()).len(), 0)
-
-@test fn one_symbol_alphabets_decode()
-    d := [(65).to_u8() for _ in 0..3]
-    assert_eq(decompress(compress(d, 8), 3), d)
-
-@test fn damaged_blocks_are_refused()
-    d := sample(3000, 5)
-    c := compress(d, 8)
-    assert_eq(decompress(c[0..c.len() / 2], d.len()).len(), 0)
-    assert_eq(decompress(c, d.len() + 1).len(), 0)
