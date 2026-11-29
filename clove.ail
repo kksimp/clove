@@ -1241,6 +1241,16 @@ fn grep_batch(archive str, a Archive, gs List[int]) Decoded ! CloveError | fs.Io
 ## set of candidates does not read the archive between them.
 GREP_GAP := 262144
 
+## Where the files that start inside a buffer at stream offset `gbs` of `n` bytes start
+## in it (after its first byte): a line ends there, newline or not.
+fn starts_in(fstarts List[int], gbs int, n int) List[int]
+    mut out := List[int]()
+    mut k := lower_bound(fstarts, gbs + 1)
+    while k < fstarts.len() and fstarts[k] < gbs + n
+        out.push(fstarts[k] - gbs)
+        k += 1
+    out
+
 ## The first index in the ascending list `xs` whose value is at least `v`.
 fn lower_bound(xs List[int], v int) int
     mut lo := 0
@@ -1294,25 +1304,32 @@ fn grep_in(
     # Pass 1: each file's candidate blocks, and every block that must be decoded.
     mut fidx := List[int]()
     mut fcands := List[List[int]]()
+    # want: a candidate block of some file; nbr: the next block of a candidate, needed
+    # only if a match can cross into it
     mut want := [false for _ in 0..nblk]
+    mut nbr := [false for _ in 0..nblk]
     for fi in 0..a.files.len()
         f := a.files[fi]
         if (only != "" and f.name != only) or f.kind != 0 or f.size == 0
             continue
         first := first_block(f, a.bsize)
         nb := end_block(f, a.bsize) - first
-        cands := if ix.ok then search.candidates(
+        # 2 * j, plus 1 when a match can cross into the file's next block
+        sp := if ix.ok then search.spans(
             ix,
             tl.b,
             first,
             nb,
             pb,
             binary,
-        ) else [j for j in 0..nb]
-        for j in cands
+        ) else [2 * j + 1 for j in 0..nb]
+        mut cands := List[int]()
+        for c in sp
+            j := c.shr(1)
+            cands.push(j)
             want[first + j] = true
-            if j + 1 < nb
-                want[first + j + 1] = true
+            if c.bit_and(1) == 1 and j + 1 < nb
+                nbr[first + j + 1] = true
         fidx.push(fi)
         fcands.push(cands)
     mut need := List[int]()
@@ -1356,34 +1373,67 @@ fn grep_in(
                 hits[dropped] = List[int]()
                 dropped += 1
             if not scanned[g]
-                # g, and g + 1 when it is wanted, must be decoded
-                top := if g + 1 < nblk and want[g + 1] then g + 1 else g
-                while not have[top]
-                    mut gs := [need[ni]]
-                    ni += 1
-                    while ni < need.len() and gs.len() < decode_batch()
-                        prev := gs[gs.len() - 1]
-                        if a.offs[need[ni]] - (a.offs[prev] + a.clens[prev]) > GREP_GAP
-                            break
-                        gs.push(need[ni])
+                # g must be decoded, and g + 1 when it is a candidate itself (then it is
+                # joined before the scan). When it is only the next block of a candidate,
+                # it is decoded alone after the scan of g, and only if a match can cross
+                # into it or the last hit's line runs on into it.
+                mut top := g
+                mut step := 0
+                while step < 2
+                    h := if step == 0 then g else top
+                    if not have[h] and not want[h]
+                        got := grep_batch(archive, a, [h])?
+                        r.decoded += 1
+                        blk[h] = got.blocks[0]
+                        have[h] = true
+                    while not have[h]
+                        mut gs := [need[ni]]
                         ni += 1
-                    got := grep_batch(archive, a, gs)?
-                    r.decoded += gs.len()
-                    for q in 0..gs.len()
-                        blk[gs[q]] = got.blocks[q]
-                        have[gs[q]] = true
-                for h in g..top + 1
-                    if blk[h].len() != raw_len(a.total, a.bsize, h)
-                        return Bad(why: "{f.name}: block {h - first} is damaged")
+                        while ni < need.len() and gs.len() < decode_batch()
+                            prev := gs[gs.len() - 1]
+                            if a.offs[need[ni]] - (a.offs[prev] + a.clens[prev]) > GREP_GAP
+                                break
+                            gs.push(need[ni])
+                            ni += 1
+                        got := grep_batch(archive, a, gs)?
+                        r.decoded += gs.len()
+                        for q in 0..gs.len()
+                            blk[gs[q]] = got.blocks[q]
+                            have[gs[q]] = true
+                    for k in g..h + 1
+                        if blk[k].len() != raw_len(a.total, a.bsize, k)
+                            return Bad(why: "{f.name}: block {k - first} is damaged")
+                    own := blk[g]
+                    gbs := g * a.bsize
+                    if step == 0
+                        if g + 1 < nblk and want[g + 1]
+                            top = g + 1
+                        else
+                            hits[g] = search.scan(
+                                own,
+                                own.len(),
+                                pb,
+                                fold,
+                                starts_in(fstarts, gbs, own.len()),
+                            )
+                            hs := hits[g]
+                            if g + 1 < nblk
+                                and nbr[g + 1]
+                                and (search.may_cross(own, pb, fold) or (hs.len() > 0 and search.line_end(own, hs[hs.len() - 1]) == own.len()))
+                                top = g + 1
+                            else
+                                step = 2
+                    step += 1
                 own := blk[g]
                 buf := if top > g then own + blk[top] else own
-                gbs := g * a.bsize
-                mut starts := List[int]()
-                mut fs0 := lower_bound(fstarts, gbs + 1)
-                while fs0 < fstarts.len() and fstarts[fs0] < gbs + buf.len()
-                    starts.push(fstarts[fs0] - gbs)
-                    fs0 += 1
-                hits[g] = search.scan(buf, own.len(), pb, fold, starts)
+                if top > g
+                    hits[g] = search.scan(
+                        buf,
+                        own.len(),
+                        pb,
+                        fold,
+                        starts_in(fstarts, g * a.bsize, buf.len()),
+                    )
                 cat[g] = buf
                 scanned[g] = true
             buf := cat[g]
