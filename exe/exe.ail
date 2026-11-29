@@ -42,6 +42,80 @@ pub fn detect(b bytes) int
             return ARM64
     NONE
 
+SLICE := 16384
+SLICES := 8
+TBITS := 12
+
+## Repeated near call targets in `d[lo..hi]`: E8/E9 with a 00 or FF top byte whose
+## target, converted to a position in the block of `n` bytes, lands inside it and was
+## already the target of an earlier call in the slice. `seen` holds 1 + the position of
+## the last call per target hash.
+fn x86_repeats(d List[u8], lo int, hi int, n int, mut seen List[int]) int
+    mut r := 0
+    mut i := lo
+    while i + 5 <= hi
+        op := d[i].to_int()
+        if (op == 232 or op == 233) and (d[i + 4] == 0 or d[i + 4] == 255)
+            v := d[i + 1].to_int() + d[i + 2].to_int().shl(8) + d[i + 3].to_int().shl(16)
+            t := v + i + 5 - (if d[i + 4] == 255 then 16777216 else 0)
+            if t >= 0 and t < n
+                h := (t * 2654435761).shr(20).bit_and((1).shl(TBITS) - 1)
+                if seen[h] == t + 1
+                    r += 1
+                seen[h] = t + 1
+            i += 5
+            continue
+        i += 1
+    r
+
+## The same for ARM64 `bl` words (4-byte aligned in the block).
+fn arm64_repeats(d List[u8], lo int, hi int, n int, mut seen List[int]) int
+    mut r := 0
+    mut i := (lo + 3) / 4 * 4
+    while i + 4 <= hi
+        if d[i + 3].to_int().shr(2) == 37
+            imm := d[i].to_int()
+                + d[i + 1].to_int().shl(8)
+                + d[i + 2].to_int().shl(16)
+                + d[i + 3].to_int().bit_and(3).shl(24)
+            off := if imm >= 33554432 then imm - 67108864 else imm
+            t := off + i / 4
+            if t >= 0 and t < n / 4
+                h := (t * 2654435761).shr(20).bit_and((1).shl(TBITS) - 1)
+                if seen[h] == t + 1
+                    r += 1
+                seen[h] = t + 1
+        i += 4
+    r
+
+## The executable filter for a block from its content (not a file header), so code inside
+## tars and libraries gets it and data inside programs does not. Over the probe's sample
+## (up to eight 16 KB slices), counts calls whose block-relative target repeats an earlier
+## call's; machine code that the filter helps has hundreds per 100 KB, while data, text
+## and the data sections of programs have none (measured per 1 MB block of the bench
+## exe and lib, where the filter costs 2 to 18% on such blocks). A filter is chosen at
+## 1 repeat per 2,000 sampled bytes, the larger count winning.
+pub fn choose(d List[u8]) int
+    n := d.len()
+    if n < 4096
+        return NONE
+    mut sx := [0 for _ in 0..(1).shl(TBITS)]
+    mut sa := [0 for _ in 0..(1).shl(TBITS)]
+    mut rx := 0
+    mut ra := 0
+    mut total := 0
+    whole := n <= SLICE * SLICES
+    nslices := if whole then 1 else SLICES
+    for s in 0..nslices
+        lo := if whole then 0 else (n - SLICE) * s / (SLICES - 1)
+        hi := if whole then n else lo + SLICE
+        rx += x86_repeats(d, lo, hi, n, mut sx)
+        ra += arm64_repeats(d, lo, hi, n, mut sa)
+        total += hi - lo
+    if rx * 2000 < total and ra * 2000 < total
+        return NONE
+    if rx >= ra then X86 else ARM64
+
 ## x86 near call/jump targets: the 32-bit displacement after E8/E9 is converted
 ## when its top byte is 00 or FF (a near target), as a 25-bit value, so the top
 ## byte stays 00 or FF and the decoder makes the same choice. The four bytes after
@@ -165,3 +239,32 @@ fn sample(n int, seed int) List[u8]
     assert_eq(detect(bytes.from_list(elf)), X86)
     assert_eq(detect(b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"), ARM64)
     assert_eq(detect(b"plain text, not a program"), NONE)
+
+## Calls to a few shared targets, as compiled code has them.
+fn code_like(n int, arm bool) List[u8]
+    mut d := sample(n, 11)
+    mut k := 0
+    while k * 64 + 8 < n
+        p := k * 64
+        t := 1000 + (k % 5) * 4096
+        if arm
+            w := (t / 4 - p / 4).bit_and(67108863) + 2483027968
+            for j in 0..4
+                d[p + j] = w.shr(8 * j).bit_and(255).to_u8()
+        else
+            rel := t - (p + 5)
+            d[p] = (232).to_u8()
+            for j in 0..4
+                d[p + 1 + j] = rel.shr(8 * j).bit_and(255).to_u8()
+        k += 1
+    d
+
+@test fn chooses_from_content()
+    assert_eq(choose(code_like(200000, false)), X86)
+    assert_eq(choose(code_like(200000, true)), ARM64)
+    assert_eq(choose(sample(200000, 4)), NONE)
+    mut text := List[u8]()
+    for i in 0..5000
+        text.extend("call the function {i % 23} again; ".to_bytes().to_list())
+    assert_eq(choose(text), NONE)
+    assert_eq(choose(code_like(1000, false)), NONE)

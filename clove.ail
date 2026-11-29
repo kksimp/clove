@@ -136,7 +136,8 @@ fn raw_len(size int, bsize int, i int) int
 ## (1 x86-64, 2 ARM64, 3 delta, filt.ail) and the delta stride in its high 4 bits. Bit 6
 ## is reserved for the opt window.
 ## `engine` is 1 (max: cm), 2 (lz level 5), 3 (opt: lz level 9, coded as lz) or 4 (fast).
-## `kinds[i]` is the executable filter for block i (the kind of the file at its first byte).
+## `kinds[i]` is the executable filter of the file at block i's first byte, a hint beside
+## the one chosen from the block's content (exe.choose).
 ## The opt engine's search depths: CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP override the
 ## defaults (32 and 8), for benchmarks only.
 fn opt_depths()(int, int)
@@ -178,7 +179,11 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
             e := (s + bsize).min(data.len())
             raw := data[s..e]
             blk := raw.to_list()
-            kind := kinds[i]
+            # The executable filter comes from the block's content: data sections of programs
+            # code smaller unfiltered (lib opt 2.8%). cm keeps the file header's filter where
+            # there is one, since its machine-code contexts help those blocks (lib max 2%).
+            hint := kinds[i]
+            kind := if engine == 1 and hint != 0 then hint else exe.choose(blk)
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
             # A delta stride is kept only when the block codes smaller with it; sampled
@@ -2083,14 +2088,16 @@ fn same_file(a str, b str) bool ! fs.IoError
     for _ in 0..14
         prog.push((0).to_u8())
     prog.extend([(62).to_u8(), (0).to_u8()])
+    # calls to four shared functions in each 4 KB block, so the content check picks the filter
     for k in 0..3000
-        rel := 50000 - k * 5
+        p := 18 + k * 8
+        rel := (p / 4096 * 4096 + 100 + (k % 4) * 64 - (p + 5)).bit_and(4294967295)
         prog.extend([
             (232).to_u8(),
             rel.bit_and(255).to_u8(),
             rel.shr(8).bit_and(255).to_u8(),
-            (0).to_u8(),
-            (0).to_u8(),
+            rel.shr(16).bit_and(255).to_u8(),
+            rel.shr(24).bit_and(255).to_u8(),
         ])
         prog.extend(test_bytes(3, k).to_list())
     fs.write_bytes("{root}/prog", bytes.from_list(prog))?
