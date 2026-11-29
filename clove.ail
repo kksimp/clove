@@ -453,8 +453,9 @@ fn read_plan(w List[u8], n int) List[int]
     pl.push(p)
     pl
 
-## Packs `data` (see above); `alone`: it is the whole stream and one small block, so cm
-## joins the small-block trial.
+## `alone`: `data` is all of the input (cm joins the small-block trial only then). It
+## comes from the caller: a batch's length depends on the thread count, and the bytes
+## must not.
 fn pack(data bytes, bsize int, engine int, trade int, kinds List[int], alone bool) Packed
     nb := nblocks(data.len(), bsize)
     od := opt_depths()
@@ -1264,6 +1265,7 @@ struct Writer
     crcs List[int]
     engines List[int]
     index List[int]
+    alone bool
 
 ## Bytes in one batch: `add` packs when `buf` reaches it.
 fn Writer.batch(self) int
@@ -1278,10 +1280,7 @@ fn Writer.room(self) int
 ## appends the packed blocks to the temporary file one by one.
 fn Writer.pack_out(mut self, data bytes) ! fs.IoError
     nb := nblocks(data.len(), self.bsize)
-    # The stream is one small block only when this is its first and last batch; a short
-    # tail batch is not alone (a batch's bounds follow the thread count, the bytes must not).
-    alone := self.flushed == 0 and data.len() < SMALL_BLOCK
-    p := pack(data, self.bsize, self.engine, self.trade, self.kinds[0..nb], alone)
+    p := pack(data, self.bsize, self.engine, self.trade, self.kinds[0..nb], self.alone)
     for q in p.parts
         fs.append_bytes(self.tmp, bytes.from_list(q))?
     self.clens.extend(p.clens)
@@ -1579,6 +1578,9 @@ fn cmd_add(
 ) ! CloveError | fs.IoError
     t0 := time.now_ms()
     items := collect(paths, skip)?
+    mut total := 0
+    for it in items
+        total += it.size
     tmp := "{archive}.tmp"
     fs.write_bytes(tmp, b"")?
     mut w := Writer(
@@ -1596,6 +1598,7 @@ fn cmd_add(
         crcs: [],
         engines: [],
         index: [],
+        alone: total < SMALL_BLOCK,
     )
     # The read plan: files that fit one block are read ahead, a load (at most one batch
     # of bytes, no bigger file inside) at a time; load k + 1 is read by tasks on all
