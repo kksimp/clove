@@ -89,9 +89,12 @@ struct FileEnt
     nl0 int
     nls int
 
+## `plain`: every name is printable ASCII with no quote or backslash, so JSON writes it
+## as it is (false when the names were not read).
 struct Archive
     bsize int
     total int
+    plain bool
     files List[FileEnt]
     offs List[int]
     clens List[int]
@@ -387,12 +390,20 @@ fn unzz(v int) int
 ## range-checked before use, so a damaged archive gives a `clove.format` error,
 ## never a trap.
 fn load_archive(path str) Archive ! CloveError | fs.IoError
+    load_some(path, ALL)
+
+## `load_archive` with only the index columns in `need` (see ALL); the others stay 0 or "".
+fn load_some(path str, need int) Archive ! CloveError | fs.IoError
+    load_find(path, need, "")
+
+## `load_some`; without NEED_NAMES, the entry named `find` (if any) still gets its name.
+fn load_find(path str, need int, find str) Archive ! CloveError | fs.IoError
     b := fs.read_range(path, 0, 262144)?
     h := parse_head(b, path)?
     if h.dstart <= b.len()
-        return parse_archive(b, path)
+        return parse_some(b, path, need, find)
     whole := fs.read_range(path, 0, h.dstart)?
-    parse_archive(whole, path)
+    parse_some(whole, path, need, find)
 
 ## The fixed part of the index; `dstart` is where the packed index ends and the data starts.
 struct Head
@@ -456,14 +467,118 @@ fn index_body(b bytes, h Head) bytes ! CloveError
         return Bad(why: "the index is damaged (length or CRC)")
     bytes.from_list(raw)
 
-## Reads `n` varints at `p` (one column of the index).
+## Reads `n` varints at `p` (one column of the index) and moves `p` past them. Each is at
+## most 8 bytes (56 bits), so a damaged one can never overflow.
 fn column(r bytes, mut p int, n int) List[int] ! CloveError
-    mut out := List[int]()
-    for _ in 0..n
-        out.push(rv(r, mut p)?)
+    mut out := [0 for _ in 0..n]
+    mut q := p
+    m := r.len()
+    mut i := 0
+    while i < n
+        mut v := 0
+        mut sh := 0
+        mut c := 128
+        while c >= 128
+            if q >= m
+                return Bad(why: "truncated at byte {q}")
+            if sh >= 56
+                return Bad(why: "varint too long at byte {q}")
+            c = r[q].to_int()
+            q += 1
+            v += c.bit_and(127).shl(sh)
+            sh += 7
+        out[i] = v
+        i += 1
+    p = q
     out
 
+## Moves `p` past `n` varints without keeping them.
+fn skip_column(r bytes, mut p int, n int) ! CloveError
+    mut q := p
+    mut left := n
+    m := r.len()
+    while left > 0
+        if q >= m
+            return Bad(why: "truncated at byte {q}")
+        if r[q] < 128
+            left -= 1
+        q += 1
+    p = q
+
+## Index columns a command can ask `parse_some` for; sizes, kinds and the block table are
+## always read. A column left out is skipped, its fields 0 (names "").
+NEED_NAMES := 1
+NEED_MODES := 2
+NEED_TIMES := 4
+NEED_LINES := 8
+ALL := 15
+
 fn parse_archive(b bytes, path str) Archive ! CloveError
+    parse_some(b, path, ALL, "")
+
+## The names of the index, front-coded: entry i shares `shares[i]` bytes with entry i - 1
+## and adds `slens[i]` bytes from `r` at `p`, which moves past them.
+fn names_of(r bytes, mut p int, shares List[int], slens List[int]) List[str] ! CloveError
+    n := shares.len()
+    mut names := List[str]()
+    mut prev := b""
+    mut i := 0
+    while i < n
+        sh := shares[i]
+        sl := slens[i]
+        if sh > prev.len() or sl > r.len() - p
+            return Bad(why: "the name of entry {i} does not fit the index")
+        if sh + sl > 65535
+            return Bad(why: "the name of entry {i} is longer than 64 KB")
+        nb := if sh == 0 then r[p..p + sl] else prev[0..sh] + r[p..p + sl]
+        p += sl
+        names.push(nb.to_str() else return Bad(why: "the name of entry {i} is not UTF-8"))
+        prev = nb
+        i += 1
+    names
+
+## Are r[lo..hi] all printable ASCII other than `"` and `\`? Every name is made of these
+## bytes (front coding only copies them), so then no name needs a JSON escape.
+fn plain_ascii(r bytes, lo int, hi int) bool
+    mut i := lo
+    while i < hi
+        c := r[i]
+        if c < 32 or c > 126 or c == 34 or c == 92
+            return false
+        i += 1
+    true
+
+## A name as a JSON string literal: as it is when the archive's names are plain.
+fn jname(a Archive, s str) str
+    if a.plain then "\"{s}\"" else js(s)
+
+## The entry whose name is `target`, or -1, found in the front-coded names without
+## building any: `m` is how many leading bytes the previous name shares with `target`.
+## `p` moves past the names.
+fn find_name(r bytes, mut p int, shares List[int], slens List[int], target bytes) int ! CloveError
+    n := shares.len()
+    t := target.len()
+    mut found := -1
+    mut m := 0
+    mut plen := 0
+    mut i := 0
+    while i < n
+        sh := shares[i]
+        sl := slens[i]
+        if sh > plen or sl > r.len() - p
+            return Bad(why: "the name of entry {i} does not fit the index")
+        if sh <= m
+            m = sh
+            while m < t and m - sh < sl and r[p + m - sh] == target[m]
+                m += 1
+        if found < 0 and m == t and sh + sl == t
+            found = i
+        p += sl
+        plen = sh + sl
+        i += 1
+    found
+
+fn parse_some(b bytes, path str, need int, find str) Archive ! CloveError
     h := parse_head(b, path)?
     r := index_body(b, h)?
     total := h.total
@@ -472,42 +587,72 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
     # Columns, in the order index_raw writes them; each read is bounded by the body,
     # so a damaged count fails as truncation.
     mut p := 0
-    shares := column(r, mut p, n)?
-    slens := column(r, mut p, n)?
     mut names := List[str]()
-    mut prev := b""
-    for i in 0..n
-        if shares[i] > prev.len() or slens[i] > r.len() - p
-            return Bad(why: "the name of entry {i} does not fit the index")
-        nb := if shares[i] == 0 then r[p..p + slens[i]] else prev[0..shares[i]] + r[p..p + slens[i]]
-        p += slens[i]
-        if nb.len() > 65535
-            return Bad(why: "the name of entry {i} is longer than 64 KB")
-        names.push(nb.to_str() else return Bad(why: "the name of entry {i} is not UTF-8"))
-        prev = nb
+    mut plain := false
+    if need.bit_and(NEED_NAMES) != 0
+        shares := column(r, mut p, n)?
+        slens := column(r, mut p, n)?
+        p0 := p
+        names = names_of(r, mut p, shares, slens)?
+        plain = plain_ascii(r, p0, p)
+    else
+        mut found := -1
+        if find != ""
+            shares := column(r, mut p, n)?
+            slens := column(r, mut p, n)?
+            found = find_name(r, mut p, shares, slens, find.to_bytes())?
+        else
+            skip_column(r, mut p, n)?
+            slens := column(r, mut p, n)?
+            mut sum := 0
+            for v in slens
+                sum += v
+            if sum > r.len() - p
+                return Bad(why: "the names do not fit the index")
+            p += sum
+        names = ["" for _ in 0..n]
+        if found >= 0
+            names[found] = find
     if n > r.len() - p
         return Bad(why: "truncated index: {n} kinds at byte {p}")
-    kinds := to_ints(r[p..p + n])
+    kp := p
     p += n
     sizes := column(r, mut p, n)?
-    modes := column(r, mut p, n)?
-    mdeltas := column(r, mut p, n)?
-    nl0s := column(r, mut p, n)?
-    nlss := column(r, mut p, n)?
+    zeros := [0 for _ in 0..n]
+    mut modes := zeros
+    if need.bit_and(NEED_MODES) != 0
+        modes = column(r, mut p, n)?
+    else
+        skip_column(r, mut p, n)?
+    mut mdeltas := zeros
+    if need.bit_and(NEED_TIMES) != 0
+        mdeltas = column(r, mut p, n)?
+    else
+        skip_column(r, mut p, n)?
+    mut nl0s := zeros
+    mut nlss := zeros
+    if need.bit_and(NEED_LINES) != 0
+        nl0s = column(r, mut p, n)?
+        nlss = column(r, mut p, n)?
+    else
+        skip_column(r, mut p, n)?
+        skip_column(r, mut p, n)?
     mut files := List[FileEnt]()
     mut off := 0
     mut mtime := 0
-    for i in 0..n
-        name := names[i]
-        kind := kinds[i]
+    mut i := 0
+    while i < n
+        kind := r[kp + i].to_int()
         size := sizes[i]
         mtime += unzz(mdeltas[i])
         if kind > 2 or (kind == 1 and size != 0) or size > total - off
+            name := if names[i] != "" then names[i] else "entry {i}"
             return Bad(why: "{name}: kind {kind} with {size} bytes at {off} of {total}")
         if mtime > MAX_MTIME or mtime < -MAX_MTIME
+            name := if names[i] != "" then names[i] else "entry {i}"
             return Bad(why: "{name}: modified time {mtime} is out of range")
         files.push(FileEnt(
-            name: name,
+            name: names[i],
             kind: kind,
             size: size,
             off: off,
@@ -517,6 +662,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
             nls: nlss[i],
         ))
         off += size
+        i += 1
     if off != total
         return Bad(why: "files hold {off} bytes, the stream {total}")
     nblk := h.nblk
@@ -546,6 +692,7 @@ fn parse_archive(b bytes, path str) Archive ! CloveError
     Archive(
         bsize: bsize,
         total: total,
+        plain: plain,
         files: files,
         offs: offs,
         clens: clens,
@@ -1050,10 +1197,10 @@ struct Sink
     parts List[str]
 
 fn Sink.put(mut self, s str)
-    if self.stream
-        io.write_bytes(s.to_bytes())
-    else
-        self.parts.push(s)
+    self.parts.push(s)
+    if self.stream and self.parts.len() >= 4096
+        io.write_bytes(self.parts.join("").to_bytes())
+        self.parts = List[str]()
 
 ## The text kept, or "" once the rest is written.
 fn Sink.done(mut self) str
@@ -1074,7 +1221,7 @@ fn list_json(archive str, a Archive, mut out Sink)
     for i in 0..a.files.len()
         f := a.files[i]
         c := packed_of(a, f)
-        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"modified_ms\": {f.mtime}}")
+        out.put("{if i > 0 then ", " else ""}\{\"name\": {jname(a, f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"modified_ms\": {f.mtime}}")
         size += f.size
         packed += c
     out.put("], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}}")
@@ -1082,22 +1229,39 @@ fn list_json(archive str, a Archive, mut out Sink)
 fn cmd_list(archive str, json bool) ! CloveError | fs.IoError
     if json
         mut out := Sink(stream: true, parts: [])
-        list_json(archive, load_archive(archive)?, mut out)
+        list_json(archive, load_some(archive, NEED_NAMES + NEED_TIMES)?, mut out)
         out.put("\n")
         out.done()
         return
-    a := load_archive(archive)?
+    a := load_some(archive, NEED_NAMES)?
     mut size := 0
     mut packed := 0
+    # Lines are joined and written a few thousand at a time; a width spec in an
+    # interpolation costs several times the padding made here.
+    pads := [" ".repeat(k) for k in 0..13]
+    mut lines := List[str]()
     for f in a.files
         c := packed_of(a, f)
-        print("{f.size:>12} {c:>12}  {f.name}{if f.kind == 1 then "/" else ""}")
+        lines.push("{pads[pad_of(f.size, 12)]}{f.size} {pads[pad_of(c, 12)]}{c}  {f.name}{if f.kind == 1 then "/" else ""}\n")
         size += f.size
         packed += c
+        if lines.len() == 4096
+            io.write_bytes(lines.join("").to_bytes())
+            lines = List[str]()
+    io.write_bytes(lines.join("").to_bytes())
     print("{size:>12} {packed:>12}  {a.files.len()} entries in {a.offs.len()} blocks")
 
+## The spaces that right-align `v` (0 or more) in `width` columns.
+fn pad_of(v int, width int) int
+    mut d := 1
+    mut x := v
+    while x >= 10
+        x = x / 10
+        d += 1
+    (width - d).max(0)
+
 fn cmd_test(archive str, json bool) ! CloveError | fs.IoError
-    a := load_archive(archive)?
+    a := load_some(archive, 0)?
     mut lo := 0
     while lo < a.offs.len()
         hi := (lo + decode_batch()).min(a.offs.len())
@@ -1159,7 +1323,7 @@ fn join_bytes(pieces List[bytes]) bytes
     level[0]
 
 fn cmd_read(archive str, name str, lo int, hi int, out str) ! CloveError | fs.IoError
-    part := read_part(archive, load_archive(archive)?, name, lo, hi)?
+    part := read_part(archive, load_find(archive, 0, name)?, name, lo, hi)?
     if out == ""
         print(part.text())
     else
@@ -1271,7 +1435,7 @@ fn run_grep(
     max int,
     only str,
 ) Found ! CloveError | fs.IoError
-    a := load_archive(archive)?
+    a := load_some(archive, NEED_NAMES + NEED_LINES)?
     if pat.to_bytes().len() == 0
         return Usage(text: "grep needs text to look for")
     if pat.to_bytes().len() > a.bsize
@@ -1530,7 +1694,7 @@ fn describe_json(archive str, a Archive, ix search.Index, mut out Sink)
         c := packed_of(a, f)
         size += f.size
         packed += c
-        out.put("{if i > 0 then ", " else ""}\{\"name\": {js(f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
+        out.put("{if i > 0 then ", " else ""}\{\"name\": {jname(a, f.name)}, \"kind\": \"{kind_name(f.kind)}\", \"size\": {f.size}, \"packed\": {c}, \"content\": \"{kind_of(ix, a, f)}\", \"newlines\": {f.nls}, \"modified_ms\": {f.mtime}, \"engines\": \{\"stored\": {en[0]}, \"cm\": {en[1]}, \"lz\": {en[2]}, \"fast\": {en[3]}}}")
     mut index_bytes := 0
     if ix.ok
         for k in ix.ks
@@ -1539,7 +1703,7 @@ fn describe_json(archive str, a Archive, ix search.Index, mut out Sink)
     out.put("], \"size\": {size}, \"packed\": {packed}, \"blocks\": {a.offs.len()}, \"index\": \{\"trigram\": {ix.ok}, \"bytes\": {index_bytes}}}")
 
 fn cmd_describe(archive str, json bool) ! CloveError | fs.IoError
-    a := load_archive(archive)?
+    a := load_some(archive, NEED_NAMES + NEED_TIMES + NEED_LINES)?
     ix := load_tail(archive, a.offs.len())?.ix
     if json
         mut out := Sink(stream: true, parts: [])
@@ -1610,7 +1774,16 @@ fn no_cache() Cached
         path: "",
         size: 0,
         mtime: 0,
-        a: Archive(bsize: 0, total: 0, files: [], offs: [], clens: [], crcs: [], engines: []),
+        a: Archive(
+            bsize: 0,
+            total: 0,
+            plain: false,
+            files: [],
+            offs: [],
+            clens: [],
+            crcs: [],
+            engines: [],
+        ),
         tl: Tail(ix: search.Index(ok: false, nl: [], text: [], ks: [], offs: []), b: b""),
     )
 
