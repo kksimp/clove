@@ -29,12 +29,21 @@ use std.hash
 
 MAGIC := b"CLV7"
 
-## Blocks per `par for` when packing: four per pool thread, so every thread gets work
-## and the chunks even out (conc.par.17), clamped to 8..64 (decoding: `decode_batch`).
-## A written `par for` whose body calls a function goes to the pool from two iterations
-## (conc.par.14). Fewer blocks in flight keep peak memory down; the bytes do not change.
-fn batch_blocks() int
-    (4 * task.threads()).max(8).min(64)
+## Blocks per `par for` when packing `bsize`-byte blocks: about BATCH_BYTES of input,
+## clamped to one to four blocks per pool thread (four even out the chunks, conc.par.17)
+## and at least two: a written `par for` whose body calls a function goes to the pool
+## from two iterations (conc.par.14). Each block in flight holds its engine's scratch
+## (about 45 MB for a 4 MB opt block), so large blocks get fewer; the bytes do not change.
+## Decoding: `decode_batch`.
+fn batch_blocks(bsize int) int
+    t := task.threads()
+    (BATCH_BYTES / bsize.max(1)).max(t).min(4 * t).max(2)
+
+## Input bytes per add batch (see `batch_blocks`): at 4 threads 16 blocks of 1 MB, 8 of
+## 4 MB. Measured on 84 MB of ELF, logs and text, opt -b 4096 at 4 threads: 16 MB (4
+## blocks, one per thread) waits on the slowest block of each batch (+10% wall); 32 MB
+## matches the old wall at about 850 MB peak; 64 MB is no faster and peaks near 1 GB.
+BATCH_BYTES := 33554432
 
 BLOCK_FAST := 1048576
 ## A block shorter than this is packed with every engine and keeps the smallest result.
@@ -107,7 +116,7 @@ struct Archive
     engines List[int]
 
 struct Packed
-    parts List[List[u8]]
+    parts List[bytes]
     clens List[int]
     crcs List[int]
     engines List[int]
@@ -196,27 +205,105 @@ fn described(stride int, c List[u8]) List[u8]
     out.extend(c)
     out
 
-fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
+## A block's payload and engine byte without the NUL bit (codec + filter << 4); engine
+## byte 0 means stored, with an empty payload (the caller keeps the raw slice).
+struct Coded
+    payload bytes
+    eng int
+
+## Codes one block (`kind`: its executable filter; `stride`: the delta stride the trial
+## kept, or 0). The payload comes back as `bytes`, 1 byte per element: at the AIL pin a
+## copy of a `List[u8]` (binding a parameter to a new name, returning it, or storing it)
+## takes 8 bytes per element, so nothing here copies `blk` or returns a parameter.
+fn code_block(
+    blk List[u8],
+    kind int,
+    stride int,
+    engine int,
+    alone bool,
+    odepth int,
+    oskip int,
+) Coded
+    n := blk.len()
+    if stride > 0 and engine != 1
+        c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
+        if c2.len() + 1 < n
+            return Coded(
+                payload: bytes.from_list(described(stride, c2)),
+                eng: codec_of(engine) + 48,
+            )
+        return Coded(payload: b"", eng: 0)
+    mut best := Coded(payload: b"", eng: 0)
+    mut blen := n
+    if not probe.incompressible(blk)
+        small := n < SMALL_BLOCK
+        c := if kind
+            == 0 then code_src(blk, engine, kind, small, alone, odepth, oskip) else code_src(
+                exe.filter(blk, kind, true),
+                engine,
+                kind,
+                small,
+                alone,
+                odepth,
+                oskip,
+            )
+        if c.payload.len() < n
+            blen = c.payload.len()
+            best = Coded(payload: c.payload, eng: c.eng + kind.shl(4))
+    if stride > 0
+        c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
+        if c2.len() + 1 < blen
+            return Coded(
+                payload: bytes.from_list(described(stride, c2)),
+                eng: codec_of(engine) + 48,
+            )
+    best
+
+## `src` (a block, filtered) through the engine; engine byte is the codec only. A small
+## block (a small input, or the stream's tail) tries fast and opt, and cm when it is all
+## the data (`alone`: cm's model tables cost about 150 MB), and keeps the smallest; the
+## engine byte is per block.
+fn code_src(src List[u8], engine int, kind int, small bool, alone bool, odepth int, oskip int) Coded
+    if not small
+        return Coded(
+            payload: bytes.from_list(code(src, engine, kind, odepth, oskip)),
+            eng: codec_of(engine),
+        )
+    mut c := fast.compress(src, 8)
+    mut used := 4
+    l := lz.compress_tuned(src, odepth, oskip)
+    if l.len() < c.len()
+        c = l
+        used = 3
+    if alone
+        m := cm.compress(src, kind)
+        if m.len() < c.len()
+            c = m
+            used = 1
+    Coded(payload: bytes.from_list(c), eng: codec_of(used))
+
+## Packs `data` (see above); `alone`: it is the whole stream and one small block, so cm
+## joins the small-block trial.
+fn pack(data bytes, bsize int, engine int, kinds List[int], alone bool) Packed
     nb := nblocks(data.len(), bsize)
     od := opt_depths()
     # Locals, not `od.0` in the loop: a field access there makes `par for` run in order (conc.par.13).
     odepth := od.0
     oskip := od.1
-    alone := data.len() < SMALL_BLOCK
-    mut parts := [List[u8]() for _ in 0..nb]
+    mut parts := [b"" for _ in 0..nb]
     mut crcs := [0 for _ in 0..nb]
-    mut codecs := [0 for _ in 0..nb]
+    mut engs := [0 for _ in 0..nb]
     mut ents := [List[int]() for _ in 0..nb]
-    mut filts := [0 for _ in 0..nb]
-    bt := batch_blocks()
+    bt := batch_blocks(bsize)
     mut first := 0
     while first < nb
         last := (first + bt).min(nb)
         par for i in first..last
             s := i * bsize
             e := (s + bsize).min(data.len())
-            raw := data[s..e]
-            blk := raw.to_list()
+            # A comprehension, not `data[s..e].to_list()`: at the AIL pin `to_list` builds 8 bytes
+            # per element (32 MB for a 4 MB block), live for the whole engine call.
+            blk := [data[k] for k in s..e]
             # The executable filter comes from the block's content: data sections of programs
             # code smaller unfiltered (lib opt 2.8%). cm keeps the file header's filter where
             # there is one, since its machine-code contexts help those blocks (lib max 2%).
@@ -234,51 +321,17 @@ fn pack(data bytes, bsize int, engine int, kinds List[int]) Packed
                 pick,
                 engine,
             ) then 0 else pick
-            parts[i] = blk
-            if stride > 0 and engine != 1
-                c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
-                if c2.len() + 1 < blk.len()
-                    parts[i] = described(stride, c2)
-                    filts[i] = 3
-                    codecs[i] = codec_of(engine)
-            else
-                if not probe.incompressible(blk)
-                    src := if kind == 0 then blk else exe.filter(blk, kind, true)
-                    mut c := src
-                    mut used := engine
-                    if blk.len() < SMALL_BLOCK
-                        # A small block (a small input, or the stream's tail) tries fast and
-                        # opt, and cm when it is all the data (cm's model tables cost about
-                        # 150 MB), and keeps the smallest; the engine byte is per block.
-                        c = fast.compress(src, 8)
-                        used = 4
-                        l := lz.compress_tuned(src, odepth, oskip)
-                        if l.len() < c.len()
-                            c = l
-                            used = 3
-                        if alone
-                            m := cm.compress(src, kind)
-                            if m.len() < c.len()
-                                c = m
-                                used = 1
-                    else
-                        c = code(src, engine, kind, odepth, oskip)
-                    if c.len() < blk.len()
-                        parts[i] = c
-                        filts[i] = kind
-                        codecs[i] = codec_of(used)
-                if stride > 0
-                    c2 := code(filt.delta(blk, stride, true), engine, 0, odepth, oskip)
-                    if c2.len() + 1 < parts[i].len()
-                        parts[i] = described(stride, c2)
-                        filts[i] = 3
-                        codecs[i] = codec_of(engine)
+            # The block is stored as a slice of `data` unless coding shrinks it; no copy of
+            # it is held through the engine call.
+            r := code_block(blk, kind, stride, engine, alone, odepth, oskip)
+            engs[i] = r.eng
+            parts[i] = if r.eng == 0 then data[s..e] else r.payload
         first = last
     clens := [q.len() for q in parts]
     # Bit 7: the block holds a NUL byte (its search entry's text flag is 0), so an
     # archive with no trailer still knows text from binary.
     engines := [
-        (if clens[i] == raw_len(data.len(), bsize, i) then 0 else codecs[i] + filts[i].shl(4))
+        (if clens[i] == raw_len(data.len(), bsize, i) then 0 else engs[i])
             + (if ents[i][4] == 0 then 128 else 0)
         for i in 0..nb
     ]
@@ -685,6 +738,12 @@ fn index_raw(files List[FileEnt], clens List[int], crcs List[int], engines List[
     h.extend(engines)
     h
 
+## The bytes of `b` as a list. At the AIL pin `b.to_list()` also allocates 8 bytes per
+## element, and a copy of its result (`mut xs := b.to_list()`) keeps that width; a
+## comprehension's list is one byte per element.
+fn byte_list(b bytes) List[u8]
+    [b[k] for k in 0..b.len()]
+
 fn header_bytes(
     bsize int,
     total int,
@@ -855,7 +914,7 @@ struct Writer
 
 ## Bytes in one batch: `add` packs when `buf` reaches it.
 fn Writer.batch(self) int
-    batch_blocks() * self.bsize
+    batch_blocks(self.bsize) * self.bsize
 
 ## How many bytes the next piece may hold: up to the end of the current batch, so a
 ## batch never needs slicing out of `buf`.
@@ -866,9 +925,12 @@ fn Writer.room(self) int
 ## appends the packed blocks to the temporary file one by one.
 fn Writer.pack_out(mut self, data bytes) ! fs.IoError
     nb := nblocks(data.len(), self.bsize)
-    p := pack(data, self.bsize, self.engine, self.kinds[0..nb])
+    # The stream is one small block only when this is its first and last batch; a short
+    # tail batch is not alone (a batch's bounds follow the thread count, the bytes must not).
+    alone := self.flushed == 0 and data.len() < SMALL_BLOCK
+    p := pack(data, self.bsize, self.engine, self.kinds[0..nb], alone)
     for q in p.parts
-        fs.append_bytes(self.tmp, bytes.from_list(q))?
+        fs.append_bytes(self.tmp, q)?
     self.clens.extend(p.clens)
     self.crcs.extend(p.crcs)
     self.engines.extend(p.engines)
@@ -919,7 +981,7 @@ fn Writer.add(mut self, piece bytes, kind int) int ! fs.IoError
         # A whole batch read in one piece is packed as it is, with no copy into `buf`.
         self.pack_out(piece)?
     else
-        self.buf.extend(piece.to_list())
+        self.buf.extend(byte_list(piece))
         if self.buf.len() >= self.batch()
             self.flush(false)?
     nl
@@ -1026,7 +1088,7 @@ fn cmd_add(
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
     # Copy the packed blocks after the header a batch at a time, so memory does not grow
     # with the archive.
-    step := batch_blocks() * bsize
+    step := batch_blocks(bsize) * bsize
     tsize := fs.metadata(tmp)?.size
     mut at := 0
     while at < tsize
@@ -1098,7 +1160,7 @@ fn gather_links(a Archive, i int, blk bytes, links List[int], mut targets List[L
         if f.size > 0 and f.off < be and f.off + f.size > bs
             lo := f.off.max(bs)
             hi := (f.off + f.size).min(be)
-            targets[j].extend(blk[lo - bs..hi - bs].to_list())
+            targets[j].extend([blk[k] for k in lo - bs..hi - bs])
 
 ## After every file is written: the links, then modes and modified times (directories
 ## last, so the files written into them do not move their times). Links come last of
@@ -2102,10 +2164,10 @@ fn cmd_bench(path str, bsize int, engine int) ! CloveError | fs.IoError
     nb := nblocks(data.len(), bsize)
     kind := exe.detect(data)
     t0 := time.now_ms()
-    p := pack(data, bsize, engine, [kind for _ in 0..nb])
+    p := pack(data, bsize, engine, [kind for _ in 0..nb], data.len() < SMALL_BLOCK)
     mut all := List[u8]()
     for q in p.parts
-        all.extend(q)
+        all.extend(byte_list(q))
     packed := bytes.from_list(all)
     t1 := time.now_ms()
     mut offs := List[int]()

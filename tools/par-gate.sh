@@ -4,7 +4,8 @@
 #   tools/par-gate.sh [REF]      REF: commit for the reference build (default origin/main)
 # Environment: AIL (default ../ail), CORPUS (a directory of files; default 16 MB of logs
 # and 16 MB of ELF files, made once in /tmp/clove-par-corpus), MODES (default fast,opt,max),
-# THREADS (default 1,2,4), SIZE_MB (default 16, for the made corpus).
+# THREADS (default 1,2,4), BLOCKS (block sizes in KB for -b, default the mode's own),
+# SIZE_MB (default 16, for the made corpus).
 # Prints a table, then `PAR GREEN` or `PAR RED (N)` as the last line.
 set -u
 cd "$(git rev-parse --show-toplevel)"
@@ -12,6 +13,7 @@ ref=${1:-origin/main}
 ail_dir=$(cd "${AIL:-../ail}" && pwd)
 modes=${MODES:-fast,opt,max}
 threads=${THREADS:-1,2,4}
+blocks=${BLOCKS:--}
 tmp=$(mktemp -d /tmp/clove-par.XXXXXX)
 trap 'git worktree remove --force "$tmp/ref" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
 
@@ -32,9 +34,9 @@ echo "building HEAD (working tree) and $ref" >&2
 git worktree add --detach "$tmp/ref" "$ref" >/dev/null 2>&1 || { echo "PAR RED (no $ref)"; exit 1; }
 (cd "$tmp/ref" && "$ail_dir/ail" build clove.ail -o "$tmp/old") >"$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; echo "PAR RED (ref build)"; exit 1; }
 
-python3 -I - "$tmp" "$corpus" "$modes" "$threads" <<'EOF'
+python3 -I - "$tmp" "$corpus" "$modes" "$threads" "$blocks" <<'EOF'
 import hashlib, os, resource, shutil, subprocess, sys, time
-tmp, corpus, modes, threads = sys.argv[1:5]
+tmp, corpus, modes, threads, blocks = sys.argv[1:6]
 
 def run(cmd, th):
     # one child per run, so ru_maxrss is that run's peak
@@ -52,32 +54,34 @@ def sha(p):
     return h.hexdigest()
 
 fails = 0
-print("| file | mode | threads | same bytes | add s | add cpu s | add MB | x s | x cpu s | x MB |")
-print("|---|---|---:|---|---:|---:|---:|---:|---:|---:|")
+print("| file | mode | block | threads | same bytes | add s | add cpu s | add MB | x s | x cpu s | x MB |")
+print("|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|")
 os.chdir(corpus)
 for f in sorted(x for x in os.listdir(".") if not x.startswith(".")):
-    for m in modes.split(","):
-        ra = f"{tmp}/ref.clove"
-        if os.path.exists(ra):
-            os.remove(ra)
-        rc, *_ = run([f"{tmp}/old", "a", "-m", m, ra, f], "1")
-        want = sha(ra) if rc == 0 else None
-        for th in threads.split(","):
-            a = f"{tmp}/a.clove"
-            if os.path.exists(a):
-                os.remove(a)
-            rc, t, c, mb = run([f"{tmp}/new", "a", "-m", m, a, f], th)
-            same = rc == 0 and want is not None and sha(a) == want
-            x = f"{tmp}/x"
-            shutil.rmtree(x, ignore_errors=True)
-            rc2, t2, c2, mb2 = run([f"{tmp}/new", "x", a, x], th)
-            ok = rc2 == 0 and subprocess.run(["cmp", "-s", f, os.path.join(x, f)]).returncode == 0
-            verdict = "yes" if same else "NO"
-            if not ok:
-                verdict += ", ROUND TRIP FAILED"
-            if not (same and ok):
-                fails += 1
-            print(f"| {f} | {m} | {th} | {verdict} | {t:.2f} | {c:.1f} | {mb} | {t2:.2f} | {c2:.1f} | {mb2} |", flush=True)
+    for bk in blocks.split(","):
+        bf = [] if bk == "-" else ["-b", bk]
+        for m in modes.split(","):
+            ra = f"{tmp}/ref.clove"
+            if os.path.exists(ra):
+                os.remove(ra)
+            rc, *_ = run([f"{tmp}/old", "a", "-m", m] + bf + [ra, f], "1")
+            want = sha(ra) if rc == 0 else None
+            for th in threads.split(","):
+                a = f"{tmp}/a.clove"
+                if os.path.exists(a):
+                    os.remove(a)
+                rc, t, c, mb = run([f"{tmp}/new", "a", "-m", m] + bf + [a, f], th)
+                same = rc == 0 and want is not None and sha(a) == want
+                x = f"{tmp}/x"
+                shutil.rmtree(x, ignore_errors=True)
+                rc2, t2, c2, mb2 = run([f"{tmp}/new", "x", a, x], th)
+                ok = rc2 == 0 and subprocess.run(["cmp", "-s", f, os.path.join(x, f)]).returncode == 0
+                verdict = "yes" if same else "NO"
+                if not ok:
+                    verdict += ", ROUND TRIP FAILED"
+                if not (same and ok):
+                    fails += 1
+                print(f"| {f} | {m} | {bk} | {th} | {verdict} | {t:.2f} | {c:.1f} | {mb} | {t2:.2f} | {c2:.1f} | {mb2} |", flush=True)
 print("PAR GREEN" if fails == 0 else f"PAR RED ({fails})")
 sys.exit(1 if fails else 0)
 EOF
