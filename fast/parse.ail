@@ -19,8 +19,8 @@ fn words(d List[u8]) List[u32]
         return List[u32]()
     mut w := List[u32]()
     mut v := d[0].to_int().shl(8) + d[1].to_int().shl(16) + d[2].to_int().shl(24)
-    for i in 0..n - 3
-        v = v.shr(8).bit_or(d[i + 3].to_int().shl(24))
+    for i in 3..n
+        v = v.shr(8).bit_or(d[i].to_int().shl(24))
         w.push(v.to_u32())
     w
 
@@ -48,12 +48,13 @@ fn low_zero_bytes(x int) int
         return 1
     if x.bit_and(16777215) != 0 then 2 else 3
 
-## The longest earlier match at `pos` (length, distance); length 0 when under MINLEN.
+## The longest earlier match at `pos` as length + distance * 512 (one int, so no tuple is
+## allocated); 0 when it is under MINLEN.
 ## The first of the longest among `depth` chain entries wins. A candidate is measured only
 ## when its first 4 bytes match and so do the 4 bytes ending one past the best so far.
-fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int)(int, int)
+fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int) int
     if pos + MINLEN > n
-        return (0, 0)
+        return 0
     limit := MAXLEN.min(n - pos)
     lo := (pos - WINDOW).max(0)
     wp := w[pos]
@@ -73,7 +74,7 @@ fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int)(
                     break
                 wb = w[pos + best - 3]
         c = prev[c].to_int() - 1
-    if best < MINLEN then (0, 0) else (best, bd)
+    if best < MINLEN then 0 else best + bd.shl(9)
 
 ## The parse of a block: `toks[i]` is a literal byte, or 256 + (length - MINLEN) with the
 ## match distance in `dists[i]` (0 beside a literal).
@@ -109,7 +110,7 @@ fn parse_into(
     mut pos := 0
     while pos < n
         f := find(w, head, prev, pos, n, depth)
-        l := f.0
+        l := f.bit_and(511)
         if pos <= last
             h := hash4(w[pos].to_int())
             prev[pos] = head[h]
@@ -127,10 +128,10 @@ fn parse_into(
         misses = 0
         # lazy: a longer match one byte later wins
         mut ml := l
-        mut md := f.1
+        mut md := f.shr(9)
         if pos + 1 < n and l < 32
             f2 := find(w, head, prev, pos + 1, n, depth)
-            if f2.0 > l + 1
+            if f2.bit_and(511) > l + 1
                 toks.push(d[pos].to_int())
                 dists.push(0)
                 pos += 1
@@ -138,8 +139,8 @@ fn parse_into(
                     h := hash4(w[pos].to_int())
                     prev[pos] = head[h]
                     head[h] = (pos + 1).to_u32()
-                ml = f2.0
-                md = f2.1
+                ml = f2.bit_and(511)
+                md = f2.shr(9)
         toks.push(256 + ml - MINLEN)
         dists.push(md)
         end := (pos + ml).min(last + 1)
