@@ -172,8 +172,12 @@ fn map_init(st States) List[int]
 
 ## The SSE curve of context `cx`: 33 points over the logit range (0..65661, so u32).
 fn apm_init(nctx int) List[u32]
-    curve := [(squash((j - 16) * 128) * 16).to_u32() for j in 0..33]
-    [curve[k % 33] for k in 0..nctx * 33]
+    # Doubling copies: the same values as [curve[k % 33] for k in 0..nctx * 33]
+    # for a power-of-two nctx, without a divide per entry.
+    mut a := [(squash((j - 16) * 128) * 16).to_u32() for j in 0..33]
+    while a.len() < nctx * 33
+        a.extend(a[0..a.len()])
+    a
 
 ## The model's state. One `int` list `m` holds every scalar and every small
 ## table at a fixed offset, and the hot code is free functions over list
@@ -182,20 +186,21 @@ fn apm_init(nctx int) List[u32]
 ## along straight-line code, which it can't do for a field. The offsets:
 ##
 ##     0 c0   1 c4   2 c8   3 word0   4 word1   5 bitpos   6 mptr   7 mlen
-##     8 mctx   9 sela   10 selb   11 dota   12 dotb   13 dotf   14 pmix
-##     15 selc   16 seld   17 nib   18 tbits   19 mbits   20 exe
-##     21 dotc   22 dotd   23 the final weights in use
-##     BKT 32 (8 bucket starts)   HV 40 (8 context hashes)   CUR 48 (8 states)
+##     17 nib   18 tbits   19 mbits   20 exe   (8..16 and 21..23 unused)
+##     NXI 24 (8 rows of NEX for the states read)
+##     BKT 32 (8 bucket starts)   HV 40 (8 context hashes)   CUR 48 (8 map slots in SM)
 ##     ST 56 (19 mixer inputs)   MSM 96 (64)
 ##     O0 160 (256)   NEX 416 (350)   SM 768 (8 x 175 maps)   DT 2176 (1024)
 ##     STR 3200 (4096 stretch)   WA 7296 (19 x 256)   WB 12160 (19 x 1024)
 ##     WC 31616 (19 x 256)   WD 36480 (19 x 1024)   WF 55936 (32 x 4 final weights)
+##     SQT 56064 (squash of -2047..2047)
 ##
 ## Beside it: `t` the history slots, `a1`/`a2` the SSE curves, `mtab` the match
 ## table and `buf` the bytes so far.
 BKT := 32
 HV := 40
 CUR := 48
+NXI := 24
 ST := 56
 MSM := 96
 O0 := 160
@@ -208,7 +213,8 @@ WB := 12160
 WC := 31616
 WD := 36480
 WF := 55936
-MSIZE := 56064
+SQT := 56064
+MSIZE := 60159
 
 fn start_weight(k int) int
     if k % NIN < 1 + NORD or k % NIN >= 1 + 2 * NORD then 16000 else 4000
@@ -221,7 +227,6 @@ fn new_m(n int, exe int) List[int]
     dt := delta_table()
     mut m := [0 for _ in 0..MSIZE]
     m[0] = 1
-    m[14] = 2048
     m[18] = bits_for(n * 2, 12, TCAP)
     m[19] = bits_for(n, 10, 20)
     m[20] = exe
@@ -239,6 +244,8 @@ fn new_m(n int, exe int) List[int]
         m[DT + i] = dt[i]
     for i in 0..4096
         m[STR + i] = sq[i]
+    for i in 0..4095
+        m[SQT + i] = squash(i - 2047)
     for i in 0..NIN * 256
         m[WA + i] = start_weight(i)
     for i in 0..NIN * 1024
@@ -249,42 +256,56 @@ fn new_m(n int, exe int) List[int]
         m[WD + i] = start_weight(i)
     m
 
-## Bucket starts of the context models for the next nibble, and the slot within
-## a bucket for the next bit. Each context hashes once per nibble to a bucket of
+## Bucket starts of the context models for a new nibble (bit 0 or 4), and the
+## first bit's slot within a bucket (code_bit moves it on). Each context hashes once per nibble to a bucket of
 ## 16 one-byte slots (four buckets to a cache line); the bits of the nibble so
 ## far pick slots 1..15, so a byte costs two cache misses per context instead
 ## of eight. Slot 0 holds a check byte from other bits of the hash: a bucket
 ## that belongs to a different context is cleared before use.
 fn set_idx(mut m List[int], mut t List[u8])
     c0 := m[0]
-    bitpos := m[5]
-    if bitpos == 0 or bitpos == 4
-        tbits := m[18]
-        bmask := (1).shl(tbits - 4) - 1
-        for i in 0..NORD
-            h := (m[HV + i] + c0 * 40503) * 2654435761
-            b := h.shr(20).bit_and(bmask).shl(4) + i.shl(tbits)
-            m[BKT + i] = b
-            check := h.shr(44).bit_and(255)
-            if t[b].to_int() != check
-                t[b] = check.to_u8()
-                for k in 1..16
-                    t[b + k] = (0).to_u8()
-    m[17] = if bitpos < 4 then c0 else (1).shl(bitpos - 4) + c0.bit_and((1).shl(bitpos - 4) - 1)
+    tbits := m[18]
+    bmask := (1).shl(tbits - 4) - 1
+    for i in 0..NORD
+        h := (m[HV + i] + c0 * 40503) * 2654435761
+        b := h.shr(20).bit_and(bmask).shl(4) + i.shl(tbits)
+        m[BKT + i] = b
+        check := h.shr(44).bit_and(255)
+        if t[b].to_int() != check
+            t[b] = check.to_u8()
+            for k in 1..16
+                t[b + k] = (0).to_u8()
+    m[17] = 1
 
 ## A slot of a map: a 21-bit probability over a 10-bit hit count. `rate` is the
 ## step for that count (`DT`): fast at first, then settling at 1/limit.
+## Here and in the mixers, `wrapping_*` marks arithmetic that can't overflow
+## (here p < 2^21 and rate < 2^16): the same values as `+ - *`, without an
+## overflow test per operation in the hottest code.
 fn adapt(e int, y int, limit int, rate int) int
     n := e.bit_and(1023)
     p := e.shr(10)
-    p2 := p + ((y.shl(21) - p) * rate) / 65536
+    p2 := p.wrapping_add(y.shl(21).wrapping_sub(p).wrapping_mul(rate) / 65536)
     n2 := if n < limit then n + 1 else n
-    p2.shl(10) + n2
+    p2.shl(10).wrapping_add(n2)
 
-## The probability (12 bits) that the next bit is 1. Inputs: 0 the order-0 model,
-## 1..8 the histories' logits, 9 the match model, 10 a bias, 11..18 the histories'
-## linear leans (0 for a context never seen).
-fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]) int
+## Codes one bit: predicts it (a 12-bit probability that it is 1), codes it with
+## the arithmetic coder's state `cs` (x1, x2, and for decoding x), and learns it.
+## `yin` is the bit to encode, or -1 to decode one; returns the bit. Prediction
+## and learning share one body so the mixer state stays in locals between them.
+##
+## Mixer inputs: 0 the order-0 model, 1..8 the histories' logits, 9 the match
+## model, 10 a bias, 11..18 the histories' linear leans (0 for a context never seen).
+fn code_bit(
+    mut m List[int],
+    mut t List[u8],
+    mut a1 List[u32],
+    mut a2 List[u32],
+    mut buf List[u8],
+    mut mtab List[u32],
+    mut cs List[int],
+    yin int,
+) int
     c0 := m[0]
     c4 := m[1]
     bitpos := m[5]
@@ -295,8 +316,10 @@ fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]
         # The mask makes a full-width int to store: AIL before 53fa67de stored
         # a widened sized value at its narrow width (type.num.15).
         s := t[m[BKT + i] + nib].to_int().bit_and(255)
-        m[CUR + i] = s
-        p := m[SM + i * NSTATES + s].shr(19)
+        j := SM + i * NSTATES + s
+        m[CUR + i] = j
+        m[NXI + i] = NEX + s * 2
+        p := m[j].shr(19)
         m[ST + 1 + i] = m[STR + p]
         m[ST + 11 + i] = if s == 0 then 0 else (p - 2048) / 4
     mut mb := 0
@@ -310,7 +333,6 @@ fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]
             mctx = lb * 2 + ebit
             m[ST + 9] = m[STR + m[MSM + mctx].shr(19)]
             mb = if mlen < 16 then 1 else if mlen < 32 then 2 else 3
-    m[8] = mctx
     m[ST + 10] = 256
     sela := WA + c0 * NIN
     selb := WB + (c4.bit_and(255) + 256 * mb) * NIN
@@ -323,10 +345,10 @@ fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]
     mut dd := 0
     for k in 0..NIN
         x := m[ST + k]
-        da += m[sela + k] * x
-        db += m[selb + k] * x
-        dc += m[selc + k] * x
-        dd += m[seld + k] * x
+        da = da.wrapping_add(m[sela + k].wrapping_mul(x))
+        db = db.wrapping_add(m[selb + k].wrapping_mul(x))
+        dc = dc.wrapping_add(m[selc + k].wrapping_mul(x))
+        dd = dd.wrapping_add(m[seld + k].wrapping_mul(x))
     dota := (da / 65536).max(-2047).min(2047)
     dotb := (db / 65536).max(-2047).min(2047)
     dotc := (dc / 65536).max(-2047).min(2047)
@@ -334,18 +356,7 @@ fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]
     wfi := WF + (mb * 8 + bitpos) * 4
     df := m[wfi] * dota + m[wfi + 1] * dotb + m[wfi + 2] * dotc + m[wfi + 3] * dotd
     dotf := (df / 65536).max(-2047).min(2047)
-    pmix := squash(dotf).max(1).min(4095)
-    m[9] = sela
-    m[10] = selb
-    m[11] = dota
-    m[12] = dotb
-    m[15] = selc
-    m[16] = seld
-    m[21] = dotc
-    m[22] = dotd
-    m[23] = wfi
-    m[13] = dotf
-    m[14] = pmix
+    pmix := m[SQT + 2047 + dotf].max(1).min(4095)
     # SSE: each stage interpolates its context's curve at pmix's logit.
     sp := m[STR + pmix] + 2048
     w := sp.bit_and(127)
@@ -353,85 +364,70 @@ fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]
     j2 := (c0 + c4.bit_and(255).shl(8)) * 33 + sp.shr(7)
     p1 := (a1[j1].to_int() * (128 - w) + a1[j1 + 1].to_int() * w).shr(11)
     p2 := (a2[j2].to_int() * (128 - w) + a2[j2 + 1].to_int() * w).shr(11)
-    ((pmix + p1 + 2 * p2) / 4).max(1).min(4095)
-
-## Learns the bit `y` that `predict` just gave a probability for, and moves on.
-fn update(
-    mut m List[int],
-    mut t List[u8],
-    mut a1 List[u32],
-    mut a2 List[u32],
-    mut buf List[u8],
-    mut mtab List[u32],
-    y int,
-)
-    c0 := m[0]
-    c4 := m[1]
-    bitpos := m[5]
-    nib := m[17]
-    sela := m[9]
-    selb := m[10]
-    dota := m[11]
-    dotb := m[12]
-    pmix := m[14]
-    # A step is (input * error + 32768) / 65536 with inputs within +-2047, so an
-    # error within +-16 moves no weight: those loops are skipped, same bytes.
-    ea := (y.shl(12) - squash(dota)) * MIXLR
-    if ea > 16 or ea < -16
-        for k in 0..NIN
-            m[sela + k] += (m[ST + k] * ea + 32768) / 65536
-    eb := (y.shl(12) - squash(dotb)) * MIXLR
-    if eb > 16 or eb < -16
-        for k in 0..NIN
-            m[selb + k] += (m[ST + k] * eb + 32768) / 65536
-    dotc := m[21]
-    ec := (y.shl(12) - squash(dotc)) * MIXLR
-    if ec > 16 or ec < -16
-        selc := m[15]
-        for k in 0..NIN
-            m[selc + k] += (m[ST + k] * ec + 32768) / 65536
-    dotd := m[22]
-    ed := (y.shl(12) - squash(dotd)) * MIXLR
-    if ed > 16 or ed < -16
-        seld := m[16]
-        for k in 0..NIN
-            m[seld + k] += (m[ST + k] * ed + 32768) / 65536
+    pr := ((pmix + p1 + 2 * p2) / 4).max(1).min(4095)
+    x1 := cs[0]
+    x2 := cs[1]
+    xmid := x1 + (x2 - x1).shr(12) * pr
+    y := if yin >= 0 then yin else if cs[2] <= xmid then 1 else 0
+    if y == 1
+        cs[1] = xmid
+    else
+        cs[0] = xmid + 1
+    # Learning.
+    # A step is (input * error + 32768) / 65536 with inputs within +-2047 and
+    # errors within +-2^17, so a weight moves under 2^12 a bit and stays below
+    # 2^45 in a block of at most 1 GB (2^33 bits); the dot products stay below
+    # 2^61, so the wrapping operations here and in the prediction never wrap.
+    ea := (y.shl(12) - m[SQT + 2047 + dota]) * MIXLR
+    eb := (y.shl(12) - m[SQT + 2047 + dotb]) * MIXLR
+    ec := (y.shl(12) - m[SQT + 2047 + dotc]) * MIXLR
+    ed := (y.shl(12) - m[SQT + 2047 + dotd]) * MIXLR
+    for k in 0..NIN
+        x := m[ST + k]
+        m[sela + k] = m[sela + k].wrapping_add(x.wrapping_mul(ea).wrapping_add(32768) / 65536)
+        m[selb + k] = m[selb + k].wrapping_add(x.wrapping_mul(eb).wrapping_add(32768) / 65536)
+        m[selc + k] = m[selc + k].wrapping_add(x.wrapping_mul(ec).wrapping_add(32768) / 65536)
+        m[seld + k] = m[seld + k].wrapping_add(x.wrapping_mul(ed).wrapping_add(32768) / 65536)
     ef := (y.shl(12) - pmix) * FINLR
-    wfi := m[23]
     m[wfi] += (dota * ef + 32768) / 65536
     m[wfi + 1] += (dotb * ef + 32768) / 65536
     m[wfi + 2] += (dotc * ef + 32768) / 65536
     m[wfi + 3] += (dotd * ef + 32768) / 65536
-    sp := m[STR + pmix] + 2048
     j0 := sp.shr(7)
     near := if sp.bit_and(127) < 64 then j0 else j0 + 1
     g := y.shl(16) + y.shl(7) - y - y
-    j1 := c0 * 33 + near
-    v1 := a1[j1].to_int()
-    a1[j1] = (v1 + (g - v1) / SSERATE).to_u32()
-    j2 := (c0 + c4.bit_and(255).shl(8)) * 33 + near
-    v2 := a2[j2].to_int()
-    a2[j2] = (v2 + (g - v2) / SSERATE).to_u32()
+    k1 := c0 * 33 + near
+    v1 := a1[k1].to_int()
+    a1[k1] = (v1 + (g - v1) / SSERATE).to_u32()
+    k2 := (c0 + c4.bit_and(255).shl(8)) * 33 + near
+    v2 := a2[k2].to_int()
+    a2[k2] = (v2 + (g - v2) / SSERATE).to_u32()
     e0 := m[O0 + c0]
     m[O0 + c0] = adapt(e0, y, LIMIT, m[DT + e0.bit_and(1023)])
     for i in 0..NORD
-        hs := m[CUR + i]
-        j := SM + i * NSTATES + hs
+        j := m[CUR + i]
         es := m[j]
         m[j] = adapt(es, y, LIMIT, m[DT + es.bit_and(1023)])
-        t[m[BKT + i] + nib] = m[NEX + hs * 2 + y].to_u8()
-    mctx := m[8]
+        t[m[BKT + i] + nib] = m[m[NXI + i] + y].to_u8()
     if mctx >= 0
         em := m[MSM + mctx]
         m[MSM + mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
+    # The next bit's slot in each bucket: the nibble so far, with a leading 1. A
+    # new nibble (bit 0 or 4) hashes new buckets first (set_idx).
     if bitpos == 7
         end_byte(mut m, mut buf, mut mtab, c0 * 2 + y - 256)
         m[0] = 1
         m[5] = 0
+        set_idx(mut m, mut t)
+    elif bitpos == 3
+        m[0] = c0 * 2 + y
+        m[5] = 4
+        set_idx(mut m, mut t)
     else
         m[0] = c0 * 2 + y
         m[5] = bitpos + 1
-    set_idx(mut m, mut t)
+        m[17] = nib * 2 + y
+    y
 
 fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
     buf.push(b.to_u8())
@@ -487,11 +483,6 @@ fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
     m[6] = mptr
     m[7] = mlen
 
-struct Coder
-    out List[u8]
-    x1 int
-    x2 int
-
 ## Compresses `d` to a self-contained block; `exe` as for new_m.
 pub fn compress(d List[u8], exe int) List[u8]
     mut m := new_m(d.len(), exe)
@@ -501,29 +492,24 @@ pub fn compress(d List[u8], exe int) List[u8]
     mut a2 := apm_init(65536)
     mut buf := List[u8]()
     set_idx(mut m, mut t)
-    mut c := Coder(out: [], x1: 0, x2: 4294967295)
+    mut out := List[u8]()
+    mut cs := [0, 4294967295, 0]
     for byte in d
         b := byte.to_int()
         mut i := 7
         while i >= 0
-            y := b.shr(i).bit_and(1)
-            p := predict(mut m, t, a1, a2, buf)
-            xmid := c.x1 + (c.x2 - c.x1).shr(12) * p
-            if y == 1
-                c.x2 = xmid
-            else
-                c.x1 = xmid + 1
-            update(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, y)
-            while c.x1.bit_xor(c.x2).bit_and(4278190080) == 0
-                c.out.push(c.x2.shr(24).to_u8())
-                c.x1 = c.x1.shl(8).bit_and(4294967295)
-                c.x2 = c.x2.shl(8).bit_and(4294967295).bit_or(255)
+            code_bit(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, b.shr(i).bit_and(1))
+            while cs[0].bit_xor(cs[1]).bit_and(4278190080) == 0
+                out.push(cs[1].shr(24).to_u8())
+                cs[0] = cs[0].shl(8).bit_and(4294967295)
+                cs[1] = cs[1].shl(8).bit_and(4294967295).bit_or(255)
             i -= 1
-    c.out.push(c.x1.shr(24).to_u8())
-    c.out.push(c.x1.shr(16).bit_and(255).to_u8())
-    c.out.push(c.x1.shr(8).bit_and(255).to_u8())
-    c.out.push(c.x1.bit_and(255).to_u8())
-    c.out
+    x1 := cs[0]
+    out.push(x1.shr(24).to_u8())
+    out.push(x1.shr(16).bit_and(255).to_u8())
+    out.push(x1.shr(8).bit_and(255).to_u8())
+    out.push(x1.bit_and(255).to_u8())
+    out
 
 ## Decodes `n` bytes. A damaged block gives wrong bytes, which the caller's CRC catches.
 pub fn decompress(src List[u8], n int, exe int) List[u8]
@@ -539,24 +525,15 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
     for _ in 0..4
         x = x.shl(8).bit_or(if pos < src.len() then src[pos].to_int() else 0)
         pos += 1
-    mut x1 := 0
-    mut x2 := 4294967295
+    mut cs := [0, 4294967295, x]
     for _byte in 0..n
         for _bit in 0..8
-            p := predict(mut m, t, a1, a2, buf)
-            xmid := x1 + (x2 - x1).shr(12) * p
-            mut y := 0
-            if x <= xmid
-                y = 1
-                x2 = xmid
-            else
-                x1 = xmid + 1
-            update(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, y)
-            while x1.bit_xor(x2).bit_and(4278190080) == 0
-                x1 = x1.shl(8).bit_and(4294967295)
-                x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+            code_bit(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, -1)
+            while cs[0].bit_xor(cs[1]).bit_and(4278190080) == 0
+                cs[0] = cs[0].shl(8).bit_and(4294967295)
+                cs[1] = cs[1].shl(8).bit_and(4294967295).bit_or(255)
                 nb := if pos < src.len() then src[pos].to_int() else 0
-                x = x.shl(8).bit_and(4294967295).bit_or(nb)
+                cs[2] = cs[2].shl(8).bit_and(4294967295).bit_or(nb)
                 pos += 1
     buf
 

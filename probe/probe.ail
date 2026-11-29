@@ -10,6 +10,7 @@
 SLICE := 16384
 SLICES := 8
 HBITS := 12
+HMASK := 4095
 
 ## log2 of 1 + i/256 in 16.16 fixed point, by squaring: the fractional bits of
 ## log2(x) for x in [1, 2) come out one per squaring, with no floating point.
@@ -44,12 +45,38 @@ fn lg(t List[int], x int) int
     frac := if k >= 8 then x.shr(k - 8).bit_and(255) else x.shl(8 - k).bit_and(255)
     k.shl(16) + t[frac]
 
+## `wrapping_*` marks arithmetic that can't overflow (the same values as `+ - *` without
+## an overflow test per operation): v < 2^32, so v * 789008181 < 2^62, and pos + 3 < d.len().
 fn h4(d List[u8], pos int) int
-    v := d[pos].to_int()
-        + d[pos + 1].to_int().shl(8)
-        + d[pos + 2].to_int().shl(16)
-        + d[pos + 3].to_int().shl(24)
-    (v * 789008181).shr(32 - HBITS).bit_and((1).shl(HBITS) - 1)
+    v := d[pos]
+        .to_int()
+        .wrapping_add(d[pos.wrapping_add(1)].to_int().shl(8))
+        .wrapping_add(d[pos.wrapping_add(2)].to_int().shl(16))
+        .wrapping_add(d[pos.wrapping_add(3)].to_int().shl(24))
+    v.wrapping_mul(789008181).shr(32 - HBITS).bit_and(HMASK)
+
+## How many positions of d[lo..hi] repeat the four bytes at an earlier position of the
+## slice that `heads` remembers for their hash (heads holds position + 1, 0 for none).
+## Its own function keeps the loop's few values in registers. i < hi <= d.len(),
+## p + 3 < i + 3 < hi and the count is below hi: the wrapping operations can't wrap.
+fn slice_repeats(d List[u8], mut heads List[int], lo int, hi int) int
+    mut repeats := 0
+    mut i := lo
+    end := hi - 3
+    while i < end
+        h := h4(d, i)
+        c := heads[h]
+        if c > 0
+            p := c.wrapping_sub(1)
+            if p >= lo
+                and d[p] == d[i]
+                and d[p.wrapping_add(1)] == d[i.wrapping_add(1)]
+                and d[p.wrapping_add(2)] == d[i.wrapping_add(2)]
+                and d[p.wrapping_add(3)] == d[i.wrapping_add(3)]
+                repeats = repeats.wrapping_add(1)
+        i = i.wrapping_add(1)
+        heads[h] = i
+    repeats
 
 ## True when the sample of `d` looks incompressible (see the file comment).
 pub fn incompressible(d List[u8]) bool
@@ -65,20 +92,13 @@ pub fn incompressible(d List[u8]) bool
     for s in 0..nslices
         lo := if whole then 0 else (n - SLICE) * s / (SLICES - 1)
         hi := if whole then n else lo + SLICE
-        for i in lo..hi
-            counts[d[i].to_int()] += 1
-        for i in lo..hi - 3
-            h := h4(d, i)
-            c := heads[h]
-            if c > 0
-                p := c - 1
-                if p >= lo
-                    and d[p] == d[i]
-                    and d[p + 1] == d[i + 1]
-                    and d[p + 2] == d[i + 2]
-                    and d[p + 3] == d[i + 3]
-                    repeats += 1
-            heads[h] = i + 1
+        # i < hi <= n and a count is at most n: the wrapping operations can't wrap.
+        mut i := lo
+        while i < hi
+            b := d[i].to_int()
+            counts[b] = counts[b].wrapping_add(1)
+            i = i.wrapping_add(1)
+        repeats = repeats.wrapping_add(slice_repeats(d, mut heads, lo, hi))
         total += hi - lo
     t := frac_table()
     mut bits := total * lg(t, total)
