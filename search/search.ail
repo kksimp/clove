@@ -232,19 +232,25 @@ fn same(buf bytes, i int, pat bytes, fold bool) bool
     true
 
 ## Where the matches that start in buf[0..own) are, the first of each line only.
-pub fn scan(buf bytes, own int, pat bytes, fold bool) List[int]
+## `starts` (ascending) are the positions in buf where a file starts: a line ends there too,
+## so a file with no final newline does not hide a match in the next file's first line.
+pub fn scan(buf bytes, own int, pat bytes, fold bool, starts List[int]) List[int]
     mut hits := List[int]()
     m := pat.len()
     p0 := if fold then lower(pat[0].to_int()) else pat[0].to_int()
+    mut si := 0
     mut i := 0
     while i < own and i + m <= buf.len()
         c := if fold then lower(buf[i].to_int()) else buf[i].to_int()
         if c == p0 and same(buf, i, pat, fold)
             hits.push(i)
+            while si < starts.len() and starts[si] <= i
+                si += 1
+            stop := if si < starts.len() then starts[si] else buf.len()
             mut j := i
-            while j < buf.len() and buf[j] != 10
+            while j < stop and buf[j] != 10
                 j += 1
-            i = j + 1
+            i = if j < stop then j + 1 else stop
         else
             i += 1
     hits
@@ -313,13 +319,15 @@ pub fn newlines(buf bytes, lo int, hi int) int
 
 @test fn scan_finds_lines_once()
     buf := b"alpha beta\nbeta beta\ngamma\n"
-    hits := scan(buf, buf.len(), b"beta", false)
+    hits := scan(buf, buf.len(), b"beta", false, [])
     assert_eq(hits, [6, 11])
     assert_eq(line_start(buf, 17, 0), 11)
     assert_eq(line_start(buf, 17, 13), 13)
     assert_eq(line_end(buf, 17), 20)
-    assert_eq(scan(b"Beta", 4, b"bETA", true), [0])
-    assert_eq(scan(b"Beta", 4, b"bETA", false), [])
+    assert_eq(scan(b"Beta", 4, b"bETA", true, []), [0])
+    assert_eq(scan(b"Beta", 4, b"bETA", false, []), [])
+    # a file that starts at 5 begins a new line: "ab ab" then "ab"
+    assert_eq(scan(b"ab abab", 7, b"ab", false, [5]), [0, 5])
 
 @test fn slots_fold_case()
     assert_eq(slot(65, 66, 67), slot(97, 98, 99))
