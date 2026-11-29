@@ -198,46 +198,145 @@ fn match_len(d List[u8], a int, b int, limit int) int
         k += 1
     k
 
-## The longest earlier match for `pos`, packed as (distance - 1) * 512 + length,
-## length 0 if none. An int, not a tuple: a tuple result is a heap object per call.
-fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int) int
-    if pos + MINLEN > n
-        return 0
+## The longest earlier match for `pos` of at least `minl` bytes, packed as
+## (distance - 1) * 512 + length, 0 if none. An int, not a tuple: a tuple result is
+## a heap object per call. A candidate is first tested at the byte that would make
+## it beat the best so far, so most cost one compare.
+## A match one byte shorter at under 1/128 of the distance replaces the longest
+## (LZMA's fast-mode rule): its distance costs about 7 bits less.
+fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, minl int) int
     limit := MAXLEN.min(n - pos)
-    mut best := 0
+    if pos + MINLEN > n or limit < minl
+        return 0
+    mut best := minl - 1
     mut bd := 0
+    mut pl := 0
+    mut pd := 0
     mut cand := head[hash4(d, pos)].to_int()
     mut tries := depth
+    mut want := d[pos + best]
     while cand > 0 and tries > 0
         c := cand - 1
-        if d[c + best] == d[pos + best]
+        if d[c + best] == want
             l := match_len(d, c, pos, limit)
             if l > best
+                pl = best
+                pd = bd
                 best = l
                 bd = pos - c - 1
                 if l >= limit
                     break
+                want = d[pos + best]
         cand = prev[c].to_int()
         tries -= 1
+    if best < minl
+        return 0
+    if pl + 1 == best and pl >= minl and bd.shr(7) > pd
+        return pd.shl(9) + pl
     bd.shl(9) + best
 
+## The longest repeat at `pos` of at least 2 bytes, packed as length * 4 + index,
+## 0 if none.
+fn find_rep(d List[u8], reps List[int], pos int, limit int) int
+    mut out := 0
+    if limit < 2
+        return 0
+    mut k := 0
+    while k < 4
+        r := pos - reps[k] - 1
+        # a repeat needs 2 bytes: most positions fail the first two compares
+        if r >= 0 and d[r] == d[pos] and d[r + 1] == d[pos + 1]
+            l := match_from(d, r, pos, 2, limit)
+            if l * 4 > out
+                out = l * 4 + k
+        k += 1
+    out
+
+## The bit length of v >= 0 (0 for 0).
+fn bits_of(v int) int
+    mut n := 0
+    mut t := v
+    if t >= 65536
+        t = t.shr(16)
+        n += 16
+    if t >= 256
+        t = t.shr(8)
+        n += 8
+    if t >= 16
+        t = t.shr(4)
+        n += 4
+    while t > 0
+        t = t.shr(1)
+        n += 1
+    n
+
+## The best step at `pos` for the lazy parser if its gain beats `thr`, packed as
+## (gain + 512) * 2^40 + code * 512 + length (code as in Enc.emit: 0..3 a repeat,
+## 4 + distance - 1 a match), or -1. The gain is 4 per byte less the distance's bit
+## length, so a repeat beats a normal match a few bytes longer. The repeats are
+## tried first, so the match search starts at the length that could beat them.
+fn best_at(
+    d List[u8],
+    prev List[u32],
+    head List[u32],
+    reps List[int],
+    pos int,
+    n int,
+    depth int,
+    thr int,
+) int
+    limit := MAXLEN.min(n - pos)
+    rp := find_rep(d, reps, pos, limit)
+    mut g := thr
+    mut out := -1
+    if rp > 0
+        rl := rp.shr(2)
+        ri := rp.bit_and(3)
+        rg := rl * LW - (if ri == 0 then 0 else 1)
+        if rg > g
+            g = rg
+            out = ri.shl(9) + rl
+    # a match of length l gains at most LW * l - 1 + REPB
+    minl := MINLEN.max((g + 1 - REPB) / LW + 1)
+    t := find(d, prev, head, pos, n, depth, minl)
+    ml := t.bit_and(511)
+    if ml >= MINLEN
+        md := t.shr(9)
+        mg := ml * LW - bits_of(md + 1) + REPB
+        if mg > g
+            g = mg
+            out = (md + 4).shl(9) + ml
+    if out < 0
+        return -1
+    (g + 512).shl(40) + out
+
+LW := 4
+REPB := -2
+LAZY_NICE := 32
+LAZYB := 3
+
+## Levels 1 to 6: chain depth (candidates per search) and lazy steps (positions
+## after a match's start tried for a better one, each searched at half the depth).
 fn depth_of(level int) int
     if level <= 1
         return 4
     if level == 2
         return 8
-    if level == 3
+    if level <= 4
         return 16
-    if level == 4
-        return 32
     if level == 5
-        return 64
-    if level == 6
-        return 128
-    256
+        return 32
+    64
+
+fn lazy_of(level int) int
+    if level <= 1
+        return 0
+    if level <= 3
+        return 1
+    2
 
 ## Compresses `d` to a self-contained range-coded block; level 1-6 parse greedily or
-## lazily with deeper searches, level 9 parses optimally (compress_opt).
+## lazily with deeper searches (depth_of, lazy_of), level 9 parses optimally (compress_opt).
 ## Level 9 with its own search depths: `depth` candidates per position, `skip`
 ## for the positions inside a long match that is taken whole (the bench knobs
 ## CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP; the defaults are what `compress` uses).
@@ -249,96 +348,65 @@ pub fn compress(d List[u8], level int) List[u8]
         return compress_opt(d, 32, 8)
     n := d.len()
     depth := depth_of(level)
-    lazy := level >= 3
+    lazy := lazy_of(level)
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
     mut head := [(0).to_u32() for _ in 0..HSIZE]
     mut prev := [(0).to_u32() for _ in 0..n]
     mut reps := [0, 0, 0, 0]
     mut pos := 0
+    mut nxt := 0
     mut state := 0
-    mut have := false
-    mut l1 := 0
-    mut d1 := 0
     mut miss := 0
     while pos < n
-        if not have
-            # after a long run of literals, search every 2nd and then every 4th position
-            if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
-                t := find(d, prev, head, pos, n, depth)
-                l1 = t.bit_and(511)
-                d1 = t.shr(9)
+        while nxt < pos
+            ins(mut head, mut prev, d, nxt, n)
+            nxt += 1
+        mut t := -1
+        # after a long run of literals, search every 2nd and then every 4th position
+        if miss < 64 or (miss < 256 and pos.bit_and(1) == 0) or pos.bit_and(3) == 0
+            t = best_at(d, prev, head, reps, pos, n, depth, -1000)
+        if t < 0
+            mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
+            code := if mb == d[pos].to_int() then -2 else -1
+            state = e.emit(d, pos, state, mut reps, code, 1)
+            if code == -1
+                miss += 1
             else
-                l1 = 0
-        have = false
-        ps := pos.bit_and(3)
-        limit := MAXLEN.min(n - pos)
-        mut ri := -1
-        mut rl := 0
-        for k in 0..4
-            r := pos - reps[k] - 1
-            # a repeat needs 2 bytes: most positions fail the first two compares
-            if r >= 0 and limit >= 2 and d[r] == d[pos] and d[r + 1] == d[pos + 1]
-                l := match_from(d, r, pos, 2, limit)
-                if l > rl
-                    rl = l
-                    ri = k
-        ins(mut head, mut prev, d, pos, n)
-        if rl >= 2 and rl + 1 >= l1
-            e.bit(IS_MATCH + state * 4 + ps, 1)
-            e.bit(IS_REP + state, 1)
-            if ri == 0
-                e.bit(IS_G0 + state, 0)
-                e.bit(IS_LONG + state * 4 + ps, 1)
-            else
-                e.bit(IS_G0 + state, 1)
-                if ri == 1
-                    e.bit(IS_G1 + state, 0)
-                else
-                    e.bit(IS_G1 + state, 1)
-                    e.bit(IS_G2 + state, ri - 2)
-                rep_front(mut reps, ri)
-            e.mlen(LEN_REP, rl - 2, ps)
-            for k in 1..rl
-                ins(mut head, mut prev, d, pos + k, n)
-            pos += rl
-            state = after_rep(state)
-            miss = 0
-            continue
-        if l1 >= MINLEN
-            if lazy and l1 < 32 and pos + 1 < n
-                t2 := find(d, prev, head, pos + 1, n, depth)
-                if t2.bit_and(511) > l1 + 1
-                    l1 = t2.bit_and(511)
-                    d1 = t2.shr(9)
-                    have = true
-            if not have
-                e.bit(IS_MATCH + state * 4 + ps, 1)
-                e.bit(IS_REP + state, 0)
-                e.mlen(LEN_MATCH, l1 - 2, ps)
-                e.dist(l1 - 2, d1)
-                for k in 1..l1
-                    ins(mut head, mut prev, d, pos + k, n)
-                pos += l1
-                rep_push(mut reps, d1)
-                state = after_match(state)
                 miss = 0
-                continue
-        mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
-        if mb == d[pos].to_int()
-            e.bit(IS_MATCH + state * 4 + ps, 1)
-            e.bit(IS_REP + state, 1)
-            e.bit(IS_G0 + state, 0)
-            e.bit(IS_LONG + state * 4 + ps, 0)
             pos += 1
-            state = after_short(state)
-            miss = 0
             continue
-        e.bit(IS_MATCH + state * 4 + ps, 0)
-        prevb := if pos > 0 then d[pos - 1].to_int() else 0
-        e.lit(prevb, d[pos].to_int(), mb, state >= 7)
-        pos += 1
-        state = after_lit(state)
-        miss += 1
+        mut start := pos
+        mut p := pos
+        mut step := 0
+        while step < lazy and t.bit_and(511) < LAZY_NICE and p + 1 < n
+            p += 1
+            step += 1
+            while nxt < p
+                ins(mut head, mut prev, d, nxt, n)
+                nxt += 1
+            t2 := best_at(
+                d,
+                prev,
+                head,
+                reps,
+                p,
+                n,
+                depth.shr(1).max(1),
+                t.shr(40) - 512 + step * LAZYB,
+            )
+            if t2 >= 0
+                t = t2
+                start = p
+                step = 0
+        while pos < start
+            mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
+            code := if mb == d[pos].to_int() then -2 else -1
+            state = e.emit(d, pos, state, mut reps, code, 1)
+            pos += 1
+        l := t.bit_and(511)
+        state = e.emit(d, pos, state, mut reps, t.shr(9).bit_and(2147483647), l)
+        pos += l
+        miss = 0
     for _ in 0..5
         e.shift_low()
     e.out
