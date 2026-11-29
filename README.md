@@ -29,7 +29,7 @@ Blocks compress and decode on every core. `-t N` with any command caps the
 threads at N (1 to 64; `AIL_THREADS=N` does the same); the archive's bytes do not
 depend on it.
 
-## Archive format (`CLV6`)
+## Archive format (`CLV7`)
 
 Fixed-width integers are little-endian; `varint` is unsigned LEB128 (at most 8 bytes).
 The whole index is at the front, so one read finds any block of any file. The entries'
@@ -38,20 +38,26 @@ then files sorted by extension and name, so files alike share blocks and a small
 starts with a warm model); the stream is cut into independent blocks.
 
 ```
-head:  "CLV6" | varint entry count | varint block count | varint block size | varint stream length
-       | varint index length | varint packed index length | u8 index codec (0 stored, 2 lz, 3 fast)
-       | u32 CRC32 of the index
+head:  "CLV7" | varint entry count | varint block size in KB | varint stream length
+       | varint index length * 4 + index codec (0 stored, 2 lz, 3 fast)
+       | varint packed index length (only when the codec is not 0) | u32 CRC32 of the index
+       (the block count is the stream length divided by the block size, rounded up)
 index: packed with the codec; unpacked, one column after another:
        per entry: varint bytes shared with the previous entry's name
        per entry: varint length of the rest of the name
        the rest of every name, joined (names are UTF-8, relative, no "..", at most 64 KB)
-       per entry: u8 kind (0 file, 1 directory, 2 link)
-       per entry: varint size;  per entry: varint mode
+       per entry: u8 kind (0 file, 1 directory, 2 link, 3 duplicate file; plus 4 when the
+                  file's bytes hold a NUL byte, on kinds 0 and 3 only)
+       per duplicate: varint how many entries back its file is (an earlier kind 0 entry
+                      with bytes of its own; the duplicate adds nothing to the stream)
+       per entry: varint size (0 for a duplicate: its file's);  per entry: varint mode
        per entry: varint modified ms minus the previous entry's (zigzag: 2d, or -2d-1 when negative)
        per entry: varint newlines before the entry in its first block;  per entry: varint newlines in it
+                  (both 0 for a duplicate: its file's)
        per block: varint packed length;  per block: u32 CRC32 of the raw block
        per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits filter
-       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved
+       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved for primed blocks (the block
+       continues the previous block's group); bit 7 the block holds a NUL byte (stored blocks too)
 data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it;
        a block with filter 3 starts with a descriptor byte: low 4 bits the filter (1 x86-64,
        2 ARM64, 3 delta), high 4 bits the delta stride
@@ -63,6 +69,17 @@ repeats), so data sections inside programs stay unfiltered and code inside tars 
 keeps the file header's filter where there is one). The delta filter stores each byte as its
 difference from the byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or
 8) comes from the order-0 entropy of a sample, and the block keeps it only when it codes smaller.
+
+CLV7 (from CLV6): whole-file dedup, a smaller head, no trailer on archives of one block or
+none, engine bit 7, and fast blocks of version 4. At `a`, files that share a size with another
+file are keyed by a hash of their first block and compared byte for byte (never by hash alone);
+a file equal to an earlier one becomes a duplicate entry. `x` copies it from its file, and `l`,
+`read`, `grep` and `describe` treat it as a whole file (`l` shows packed 0). Each file also
+records whether its own bytes hold a NUL byte (`describe --json` shows it as `nul`), so a text
+file is known as text even when it shares a block with a binary one. A block shorter than
+64 KB (a small input, or a stream's last block) is packed with fast and opt, and with cm too
+when it is the whole input, and keeps the smallest. The archive of an empty file is about 27
+bytes plus its name.
 
 Columns put alike values together, so the index packs well: 20,000 tiny JSON files make an index
 of 0.97 MB in CLV5 and 22 KB in CLV6. The index is packed with the fast engine, or with lz when
@@ -83,7 +100,9 @@ who is not root) and modified times, directories last.
 ## Trigram trailer (`CLX2`, `search/search.ail`)
 
 Optional, after the last block; readers that do not know it ignore it, and `grep` falls back
-to scanning every block when it is missing.
+to scanning every block when it is missing. An archive of one block or none has no trailer: its
+one block is always a candidate, its newline count is the sum of the entries' newlines, and its
+text flag is engine bit 7.
 
 ```
 per block: u32 newline count | u8 text flag (no NUL byte) | u8 k (0, or 6..15) | 2^k bits Bloom filter
@@ -158,7 +177,7 @@ gives up its copy): on the Linux cloud container `x --in-place` of 20,000 tiny f
 ## Error rules
 
 - `clove.usage`: a command line the tool can't act on; the message says what is missing.
-- `clove.format`: the archive is not CLV2, is truncated, or a block fails its CRC.
+- `clove.format`: the archive is not CLV7, is truncated, or a block fails its CRC.
 
 ## The fast engine (`fast/fast.ail`)
 
