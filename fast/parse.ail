@@ -1,0 +1,88 @@
+## The fast engine's parse: LZ77 with a hash chain and one-step lazy matching (fast.ail has the format).
+
+fn hash4(d List[u8], pos int) int
+    v := d[pos].to_int()
+        + d[pos + 1].to_int().shl(8)
+        + d[pos + 2].to_int().shl(16)
+        + d[pos + 3].to_int().shl(24)
+    (v * 789008181).shr(32 - HBITS).bit_and((1).shl(HBITS) - 1)
+
+fn match_len(d List[u8], a int, b int, limit int) int
+    mut k := 0
+    while k < limit and d[a + k] == d[b + k]
+        k += 1
+    k
+
+## The longest earlier match at `pos` (length, distance); length 0 when under MINLEN.
+fn find(d List[u8], head List[int], prev List[int], pos int, n int, depth int)(int, int)
+    if pos + MINLEN > n
+        return (0, 0)
+    limit := MAXLEN.min(n - pos)
+    mut best := 0
+    mut bd := 0
+    mut cand := head[hash4(d, pos)]
+    mut tries := depth
+    while cand > 0 and tries > 0
+        c := cand - 1
+        if pos - c > WINDOW
+            break
+        if d[c + best] == d[pos + best]
+            l := match_len(d, c, pos, limit)
+            if l > best
+                best = l
+                bd = pos - c
+                if l >= limit
+                    break
+        cand = prev[c]
+        tries -= 1
+    if best < MINLEN then (0, 0) else (best, bd)
+
+fn insert(mut head List[int], mut prev List[int], d List[u8], pos int, n int)
+    if pos + MINLEN <= n
+        h := hash4(d, pos)
+        prev[pos] = head[h]
+        head[h] = pos + 1
+
+## The parse of a block: `toks[i]` is a literal byte, or 256 + (length - MINLEN) with the
+## match distance in `dists[i]` (0 beside a literal).
+struct Toks
+    toks List[int]
+    dists List[int]
+
+## Parses `d` into literals and matches. `depth` is the hash chain length (8 for the fast mode).
+fn parse(d List[u8], depth int) Toks
+    n := d.len()
+    mut head := [0 for _ in 0..(1).shl(HBITS)]
+    mut prev := [0 for _ in 0..n]
+    mut toks := List[int]()
+    mut dists := List[int]()
+    mut pos := 0
+    while pos < n
+        t := find(d, head, prev, pos, n, depth)
+        l := t.0
+        dd := t.1
+        if l == 0
+            toks.push(d[pos].to_int())
+            dists.push(0)
+            insert(mut head, mut prev, d, pos, n)
+            pos += 1
+            continue
+        # lazy: a longer match one byte later wins
+        insert(mut head, mut prev, d, pos, n)
+        mut ml := l
+        mut md := dd
+        if pos + 1 < n and l < 32
+            t2 := find(d, head, prev, pos + 1, n, depth)
+            if t2.0 > l + 1
+                toks.push(d[pos].to_int())
+                dists.push(0)
+                pos += 1
+                insert(mut head, mut prev, d, pos, n)
+                ml = t2.0
+                md = t2.1
+        toks.push(256 + ml - MINLEN)
+        dists.push(md)
+        for k in 1..ml
+            insert(mut head, mut prev, d, pos + k, n)
+        pos += ml
+    Toks(toks: toks, dists: dists)
