@@ -512,19 +512,83 @@ fn p_mlen(p List[int], base int, l int, ps int) int
         return pb(p, base, 1) + pb(p, base + 1, 0) + p_tree(p, base + 34 + ps * 8, 3, l - 8)
     pb(p, base, 1) + pb(p, base + 1, 1) + p_tree(p, base + 66, 8, l - 16)
 
+## The price of every value of the nbits tree at `base`, into out[off + v]: the same
+## sums as p_tree, with each node's prefix price computed once (pre is scratch).
+fn tree_prices(p List[int], base int, nbits int, mut pre List[int], mut out List[int], off int)
+    top := (1).shl(nbits)
+    tree_pre(p, base, nbits, mut pre, 0)
+    for v in 0..top
+        out[off + v] = pre[top + v]
+
+## The prefix price of every node m of the nbits tree at `base`, into pre[off + m]:
+## a value v's price is pre[off + 2^nbits + v].
+fn tree_pre(p List[int], base int, nbits int, mut pre List[int], off int)
+    top := (1).shl(nbits)
+    pre[off + 1] = 0
+    mut m := 2
+    while m < 2 * top
+        h := m.shr(1)
+        pre[off + m] = pre[off + h] + pb(p, base + h, m.bit_and(1))
+        m += 1
+
+## The prefix prices of the nodes on byte v's path through the literal tree at
+## base, as tree_pre would write them, into lp[o + m]; with `matched`, instead the
+## same path's prices while it follows a match byte equal to v (the matched nodes),
+## into lp[o + 512 + m]. Stamps v as filled in window win.
+fn lit_path(
+    p List[int],
+    base int,
+    v int,
+    matched bool,
+    mut lp List[int],
+    o int,
+    mut stamp List[int],
+    so int,
+    win int,
+)
+    stamp[so + v] = win
+    top := if matched then base + 256 else base
+    oo := if matched then o + 512 else o
+    bs := if matched then 256 else 0
+    mut m := 1
+    mut c := 0
+    lp[oo + 1] = 0
+    mut i := 7
+    while i >= 0
+        b := v.shr(i).bit_and(1)
+        c += pb(p, top + b * bs + m, b)
+        m = m * 2 + b
+        lp[oo + m] = c
+        i -= 1
+
+## p_lit for a matched literal from lit_path's prices: the matched path down to
+## the first bit i that differs from the match byte (hb[x] is x's highest set
+## bit), that bit, then the rest of the plain path.
+fn p_lit_m(p List[int], lp List[int], hb List[int], o int, base int, v int, mb int) int
+    x := v.bit_xor(mb).bit_and(255)
+    if x == 0
+        return lp[o + 768 + v]
+    i := hb[x]
+    m := (v + 256).shr(i + 1)
+    b := v.shr(i).bit_and(1)
+    lp[o + 512 + m] + pb(p, base + 512 - b * 256 + m, b) + lp[o + 256 + v] - lp[o + m * 2 + b]
+
 ## p_mlen for every length code x and position context ps, into
 ## out[ps * MAXLEN + x]; the 8-bit high tree is priced once for all four.
-fn len_prices(p List[int], base int, mut out List[int])
+fn len_prices(p List[int], base int, mut pre List[int], mut hi List[int], mut out List[int])
     c0 := pb(p, base, 0)
     c1 := pb(p, base, 1) + pb(p, base + 1, 0)
     c2 := pb(p, base, 1) + pb(p, base + 1, 1)
-    hi := [c2 + p_tree(p, base + 66, 8, v) for v in 0..256]
+    tree_prices(p, base + 66, 8, mut pre, mut hi, 0)
     for ps in 0..4
+        o := ps * MAXLEN
+        tree_prices(p, base + 2 + ps * 8, 3, mut pre, mut out, o)
+        tree_prices(p, base + 34 + ps * 8, 3, mut pre, mut out, o + 8)
         for v in 0..8
-            out[ps * MAXLEN + v] = c0 + p_tree(p, base + 2 + ps * 8, 3, v)
-            out[ps * MAXLEN + 8 + v] = c1 + p_tree(p, base + 34 + ps * 8, 3, v)
+            out[o + v] += c0
+            out[o + 8 + v] += c1
         for x in 16..MAXLEN - 1
-            out[ps * MAXLEN + x] = hi[x - 16]
+            out[o + x] = c2 + hi[x - 16]
 
 fn p_dist(p List[int], l int, d int) int
     s := slot_of(d)
@@ -577,16 +641,33 @@ fn Enc.emit(mut self, d List[u8], pos int, state int, mut reps List[int], code i
     rep_push(mut reps, code - 4)
     after_match(state)
 
-## The state after step `code` from state s (reps are updated in place).
-fn step_state(s int, mut reps List[int], code int) int
-    if code == -1
-        return after_lit(s)
-    if code == -2
-        return after_short(s)
-    if code < 4
-        rep_front(mut reps, code)
+## The state after step `code` from state s, with the repeats of node j copied
+## to node at in nr (four per node) and updated there.
+fn step_state(s int, mut nr List[int], j int, at int, code int) int
+    a := at * 4
+    b := j * 4
+    if code < 1
+        nr[a] = nr[b]
+        nr[a + 1] = nr[b + 1]
+        nr[a + 2] = nr[b + 2]
+        nr[a + 3] = nr[b + 3]
+        if code == -1
+            return after_lit(s)
+        if code == -3
+            return after_rep(after_lit(s))
+        if code == -2
+            return after_short(s)
         return after_rep(s)
-    rep_push(mut reps, code - 4)
+    if code < 4
+        nr[a] = nr[b + code]
+        nr[a + 1] = nr[b]
+        nr[a + 2] = if code == 1 then nr[b + 2] else nr[b + 1]
+        nr[a + 3] = if code == 3 then nr[b + 2] else nr[b + 3]
+        return after_rep(s)
+    nr[a] = code - 4
+    nr[a + 1] = nr[b]
+    nr[a + 2] = nr[b + 1]
+    nr[a + 3] = nr[b + 2]
     after_match(s)
 
 ## Level 9's match finder (LZMA's bt4): each hash bucket roots a binary tree of
@@ -668,11 +749,136 @@ fn bt_find(
     son[ptr1] = (0).to_u32()
     nc
 
+## Prices cost[at + ln] = c0 + lp[off + ln] for ln in lo..hi + 1, keeping the
+## cheaper; a node packs its step as (code + 2) * 512 + length.
+fn price_run(
+    mut cost List[int],
+    mut node List[int],
+    lp List[int],
+    at int,
+    lo int,
+    hi int,
+    off int,
+    c0 int,
+    code int,
+)
+    # while, not for: inlined into a loop, a counted loop here gets a scan of lp per
+    # call (native.bce.12) that costs more than the loop
+    nc := (code + 2) * 512 - at
+    dl := off - at
+    mut j := at + lo
+    e := at + hi
+    while j <= e
+        c := c0 + lp[j + dl]
+        if c < cost[j]
+            cost[j] = c
+            node[j] = nc + j
+        j += 1
+
+## The match length of each of the four repeat distances at node `at` (position
+## p0), into rls[k], 0 when under two bytes. Returns the longest as k * 1024 + length.
+fn rep_lens(d List[u8], nr List[int], mut rls List[int], at int, p0 int, lim int) int
+    rls[0] = 0
+    rls[1] = 0
+    rls[2] = 0
+    rls[3] = 0
+    if lim < 2
+        return 0
+    b0 := d[p0]
+    b1 := d[p0 + 1]
+    mut best := 0
+    mut k := 0
+    while k < 4
+        rk := nr[at * 4 + k]
+        if p0 > rk and d[p0 - rk - 1] == b0 and d[p0 - rk] == b1
+            rl := 2 + match_len(d, p0 - rk + 1, p0 + 2, lim - 2)
+            rls[k] = rl
+            if rl > best.bit_and(1023)
+                best = k * 1024 + rl
+        k += 1
+    best
+
+## The four repeat distances at node `at`, each priced at every length up to its
+## match length in rls (rep_lens).
+fn price_reps(
+    rls List[int],
+    trep List[int],
+    lpr List[int],
+    mut cost List[int],
+    mut node List[int],
+    at int,
+    i int,
+    base int,
+) int
+    off := i.bit_and(3) * MAXLEN - 2
+    mut k := 0
+    while k < 4
+        if rls[k] >= 2
+            price_run(mut cost, mut node, lpr, at, 2, rls[k], off, base + trep[i * 4 + k], k)
+        k += 1
+    0
+
+## Every length of the nc matches in cl/cd at node `at`, each length at the shortest
+## distance that reaches it. The distance price depends on the length only through
+## its context (ln - 2).min(3): dtab[ctx * 128 + key] holds it by distance under 64
+## and, above, by 64 + slot, plus the align price of the low four bits.
+fn price_matches(
+    cl List[int],
+    cd List[int],
+    lpm List[int],
+    dtab List[int],
+    dal List[int],
+    slt List[int],
+    mut cost List[int],
+    mut node List[int],
+    at int,
+    nc int,
+    lim int,
+    ps int,
+    npre int,
+) int
+    off := ps * MAXLEN - 2
+    # while, not for: a for nest here gets a data-range scan of a list on every call
+    mut prevl := 1
+    mut ci := 0
+    while ci < nc
+        ml2 := cl[ci].min(lim)
+        if ml2 > prevl
+            dd := cd[ci]
+            mut key := dd
+            mut c0 := npre
+            if dd >= 64
+                key = 64 + slot_fast(slt, dd)
+                c0 += dal[dd.bit_and(15)]
+            code := (dd + 6) * 512
+            mut ln := prevl + 1
+            while ln <= 4 and ln <= ml2
+                c := c0 + dtab[(ln - 2) * 128 + key] + lpm[off + ln]
+                if c < cost[at + ln]
+                    cost[at + ln] = c
+                    node[at + ln] = code + ln
+                ln += 1
+            if ln <= ml2
+                price_run(mut cost, mut node, lpm, at, ln, ml2, off, c0 + dtab[384 + key], dd + 4)
+            prevl = ml2
+        ci += 1
+    0
+
+## slot_of by table: slt holds slot_of(v) for v < 8192.
+fn slot_fast(slt List[int], d int) int
+    if d < 8192
+        return slt[d]
+    if d < 33554432
+        return slt[d.shr(12)] + 24
+    slt[d.shr(24)] + 48
+
 ## Level 9: for each window of up to OPT positions, the cheapest coding by the
 ## current prices (literals, one-byte repeats, the four repeat distances and every
-## length of every match the binary tree finds), found front to back, then coded.
-## A match of NICE bytes or more is taken as it is and ends the window. The
-## decoder is the same as for the other levels.
+## length of every match the binary tree finds, and a literal followed by repeat 0
+## as one step), found front to back, then coded. A repeat or match of NICE bytes
+## or more is taken as it is and ends the window. The decoder is the same as for
+## the other levels. Prices change only when the window is coded, so the bit
+## prices the parser asks for are tabled once per window.
 fn compress_opt(d List[u8], depth int, skip int) List[u8]
     n := d.len()
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
@@ -683,44 +889,108 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
     mut state := 0
     mut pos := 0
     mut cost := [0 for _ in 0..OPT + 1]
-    mut fl := [0 for _ in 0..OPT + 1]
-    mut fc := [0 for _ in 0..OPT + 1]
+    mut node := [0 for _ in 0..OPT + 1]
     mut nst := [0 for _ in 0..OPT + 1]
     mut nr := [0 for _ in 0..4 * (OPT + 1)]
     mut cl := [0 for _ in 0..MAXLEN + 1]
     mut cd := [0 for _ in 0..MAXLEN + 1]
+    mut rls := [0, 0, 0, 0]
     mut lpm := [0 for _ in 0..4 * MAXLEN]
     mut lpr := [0 for _ in 0..4 * MAXLEN]
-    mut dp := [0, 0, 0, 0]
+    mut pre := [0 for _ in 0..512]
+    mut hi := [0 for _ in 0..256]
     mut dsl := [0 for _ in 0..4 * 64]
     mut dal := [0 for _ in 0..16]
-    mut nrep := [0, 0, 0, 0]
+    # distance prices by length context (price_matches)
+    mut dtab := [0 for _ in 0..4 * 128]
+    # while loops, not for: no parallel region per block (clove packs blocks in a par for)
+    mut slt := [0 for _ in 0..8192]
+    mut hb := [0 for _ in 0..256]
+    mut sv := 0
+    while sv < 8192
+        slt[sv] = slot_of(sv)
+        if sv < 256
+            hb[sv] = slot_of(sv).shr(1)
+        sv += 1
+    # per state * 4 + position context: literal flag, short repeat, match prefix,
+    # and the four repeat prefixes
+    mut tlit := [0 for _ in 0..48]
+    mut tsr := [0 for _ in 0..48]
+    mut tmat := [0 for _ in 0..48]
+    mut trep := [0 for _ in 0..192]
+    # literal tree prefix prices by previous byte high nibble (tree_pre), filled per
+    # byte on first use in a window (lit_path): lstamp holds the window that filled it,
+    # for the plain paths and from 4096 the matched paths
+    mut lit := [0 for _ in 0..16 * 1024]
+    mut lstamp := [-1 for _ in 0..2 * 16 * 256]
+    mut win := 0
     while pos < n
         w := OPT.min(n - pos)
-        for i in 0..w + 1
-            cost[i] = INF
+        # while, not for: a for here would run as a nested parallel region per window
+        mut ci := 0
+        while ci <= w
+            cost[ci] = INF
+            ci += 1
         cost[0] = 0
         nst[0] = state
-        for k in 0..4
-            nr[k] = reps[k]
-        len_prices(e.p, LEN_MATCH, mut lpm)
-        len_prices(e.p, LEN_REP, mut lpr)
+        nr[0] = reps[0]
+        nr[1] = reps[1]
+        nr[2] = reps[2]
+        nr[3] = reps[3]
+        win += 1
+        len_prices(e.p, LEN_MATCH, mut pre, mut hi, mut lpm)
+        len_prices(e.p, LEN_REP, mut pre, mut hi, mut lpr)
         for q in 0..4
-            for sx in 0..64
-                dsl[q * 64 + sx] = p_tree(e.p, SLOT + q * 64, 6, sx)
-        for vx in 0..16
+            tree_prices(e.p, SLOT + q * 64, 6, mut pre, mut dsl, q * 64)
+        mut vx := 0
+        while vx < 16
             dal[vx] = p_rtree(e.p, ALIGN, 4, vx)
+            vx += 1
+        mut dx := 0
+        while dx < 64
+            s := slot_of(dx)
+            mut ex := 0
+            if s >= 4
+                nb := s.shr(1) - 1
+                ex = p_rtree(e.p, SPEC + s * 16, nb, dx - (2 + s.bit_and(1)).shl(nb))
+            dtab[dx] = dsl[s] + ex
+            dtab[128 + dx] = dsl[64 + s] + ex
+            dtab[256 + dx] = dsl[128 + s] + ex
+            dtab[384 + dx] = dsl[192 + s] + ex
+            # slots from 12 up (distances from 64): the direct bits, align added per distance
+            ds := dx.max(12)
+            dk := (ds.shr(1) - 5) * 16
+            dtab[64 + ds] = dsl[ds] + dk
+            dtab[192 + ds] = dsl[64 + ds] + dk
+            dtab[320 + ds] = dsl[128 + ds] + dk
+            dtab[448 + ds] = dsl[192 + ds] + dk
+            dx += 1
+        for st in 0..12
+            for ps in 0..4
+                ix := st * 4 + ps
+                mpre := pb(e.p, IS_MATCH + ix, 1)
+                rpre := mpre + pb(e.p, IS_REP + st, 1)
+                tlit[ix] = pb(e.p, IS_MATCH + ix, 0)
+                tsr[ix] = rpre + pb(e.p, IS_G0 + st, 0) + pb(e.p, IS_LONG + ix, 0)
+                tmat[ix] = mpre + pb(e.p, IS_REP + st, 0)
+                trep[ix * 4] = rpre + pb(e.p, IS_G0 + st, 0) + pb(e.p, IS_LONG + ix, 1)
+                trep[ix * 4 + 1] = rpre + pb(e.p, IS_G0 + st, 1) + pb(e.p, IS_G1 + st, 0)
+                g12 := rpre + pb(e.p, IS_G0 + st, 1) + pb(e.p, IS_G1 + st, 1)
+                trep[ix * 4 + 2] = g12 + pb(e.p, IS_G2 + st, 0)
+                trep[ix * 4 + 3] = g12 + pb(e.p, IS_G2 + st, 1)
         mut at := 0
         mut fin := w
         while at < fin
             p0 := pos + at
             if at > 0
-                j0 := at - fl[at]
-                for k in 0..4
-                    nrep[k] = nr[j0 * 4 + k]
-                nst[at] = step_state(nst[j0], mut nrep, fc[at])
-                for k in 0..4
-                    nr[at * 4 + k] = nrep[k]
+                nd := node[at]
+                nst[at] = step_state(
+                    nst[at - nd.bit_and(511)],
+                    mut nr,
+                    at - nd.bit_and(511),
+                    at,
+                    nd.shr(9) - 2,
+                )
             # matches at p0, longer each time; p0 joins the tree
             mut nc := 0
             if p0 + MINLEN <= n
@@ -738,18 +1008,29 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                 )
             st := nst[at]
             ps := p0.bit_and(3)
+            ix := st * 4 + ps
             base := cost[at]
-            r0 := nr[at * 4]
-            if nc > 0 and cl[nc - 1] >= NICE and at + cl[nc - 1] <= w
-                ln := cl[nc - 1]
+            lim := MAXLEN.min(n - p0).min(w - at)
+            lr := rep_lens(d, nr, mut rls, at, p0, lim)
+            # a repeat or match of NICE bytes or more is taken whole, the repeat when it
+            # is as long
+            mut ln := 0
+            mlong := nc > 0 and cl[nc - 1] >= NICE and at + cl[nc - 1] <= w
+            if lr.bit_and(1023) >= NICE and (not mlong or lr.bit_and(1023) >= cl[nc - 1])
+                ln = lr.bit_and(1023)
+                k := lr.shr(10)
+                cost[at + ln] = base + trep[ix * 4 + k] + lpr[ps * MAXLEN + ln - 2]
+                node[at + ln] = (k + 2) * 512 + ln
+            elif mlong
+                ln = cl[nc - 1]
                 dd := cd[nc - 1]
                 cost[at + ln] = base
                     + pb(e.p, IS_MATCH + st * 4 + ps, 1)
                     + pb(e.p, IS_REP + st, 0)
                     + p_mlen(e.p, LEN_MATCH, ln - 2, ps)
                     + p_dist(e.p, ln - 2, dd)
-                fl[at + ln] = ln
-                fc[at + ln] = dd + 4
+                node[at + ln] = (dd + 6) * 512 + ln
+            if ln > 0
                 for k in 1..ln
                     q := p0 + k
                     if q + MINLEN <= n
@@ -768,92 +1049,92 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                 fin = at + ln
                 at = fin
                 break
+            r0 := nr[at * 4]
             mb := if p0 > r0 then d[p0 - r0 - 1].to_int() else -1
             prevb := if p0 > 0 then d[p0 - 1].to_int() else 0
-            lc := base + pb(e.p, IS_MATCH + st * 4 + ps, 0) + p_lit(
-                e.p,
-                prevb,
-                d[p0].to_int(),
-                mb,
-                st >= 7,
-            )
+            cur := d[p0].to_int()
+            hn := prevb.shr(4)
+            if lstamp[hn * 256 + cur] != win
+                lit_path(
+                    e.p,
+                    LIT + hn * 768,
+                    cur,
+                    false,
+                    mut lit,
+                    hn * 1024,
+                    mut lstamp,
+                    hn * 256,
+                    win,
+                )
+            mut lc := base + tlit[ix]
+            if st >= 7
+                if lstamp[4096 + hn * 256 + cur] != win
+                    lit_path(
+                        e.p,
+                        LIT + hn * 768,
+                        cur,
+                        true,
+                        mut lit,
+                        hn * 1024,
+                        mut lstamp,
+                        4096 + hn * 256,
+                        win,
+                    )
+                lc += p_lit_m(e.p, lit, hb, hn * 1024, LIT + hn * 768, cur, mb)
+            else
+                lc += lit[hn * 1024 + 256 + cur]
             if lc < cost[at + 1]
                 cost[at + 1] = lc
-                fl[at + 1] = 1
-                fc[at + 1] = -1
-            mpre := pb(e.p, IS_MATCH + st * 4 + ps, 1)
-            if mb == d[p0].to_int()
-                sc := base + mpre + pb(e.p, IS_REP + st, 1) + pb(e.p, IS_G0 + st, 0) + pb(
-                    e.p,
-                    IS_LONG + st * 4 + ps,
-                    0,
-                )
+                node[at + 1] = 512 + 1
+            if mb == cur
+                sc := base + tsr[ix]
                 if sc < cost[at + 1]
                     cost[at + 1] = sc
-                    fl[at + 1] = 1
-                    fc[at + 1] = -2
-            lim := MAXLEN.min(n - p0).min(w - at)
-            rpre := mpre + pb(e.p, IS_REP + st, 1)
-            for k in 0..4
-                rk := nr[at * 4 + k]
-                if p0 > rk
-                    rl := match_len(d, p0 - rk - 1, p0, lim)
-                    if rl >= 2
-                        mut kp := rpre
-                        if k == 0
-                            kp += pb(e.p, IS_G0 + st, 0) + pb(e.p, IS_LONG + st * 4 + ps, 1)
-                        elif k == 1
-                            kp += pb(e.p, IS_G0 + st, 1) + pb(e.p, IS_G1 + st, 0)
-                        else
-                            kp += pb(e.p, IS_G0 + st, 1) + pb(e.p, IS_G1 + st, 1) + pb(
-                                e.p,
-                                IS_G2 + st,
-                                k - 2,
-                            )
-                        b2 := base + kp
-                        for ln in 2..rl + 1
-                            rc := b2 + lpr[ps * MAXLEN + ln - 2]
-                            if rc < cost[at + ln]
-                                cost[at + ln] = rc
-                                fl[at + ln] = ln
-                                fc[at + ln] = k
-            npre := base + mpre + pb(e.p, IS_REP + st, 0)
-            mut prevl := 1
-            for ci in 0..nc
-                ml2 := cl[ci].min(lim)
-                dd2 := cd[ci]
-                # p_dist for the 4 length contexts, from the window's slot and align prices
-                s2 := slot_of(dd2)
-                mut ex := 0
-                if s2 >= 4
-                    nb2 := s2.shr(1) - 1
-                    e2 := dd2 - (2 + s2.bit_and(1)).shl(nb2)
-                    ex = if nb2 > 4 then (nb2 - 4) * 16 + dal[e2.bit_and(15)] else p_rtree(
-                        e.p,
-                        SPEC + s2 * 16,
-                        nb2,
-                        e2,
-                    )
-                for x in 0..4
-                    dp[x] = dsl[x * 64 + s2] + ex
-                for ln in (prevl + 1).max(2)..ml2 + 1
-                    mc := npre + lpm[ps * MAXLEN + ln - 2] + dp[(ln - 2).min(3)]
-                    if mc < cost[at + ln]
-                        cost[at + ln] = mc
-                        fl[at + ln] = ln
-                        fc[at + ln] = dd2 + 4
-                prevl = prevl.max(ml2)
+                    node[at + 1] = 1
+            price_reps(rls, trep, lpr, mut cost, mut node, at, ix, base)
+            if nc > 0
+                price_matches(
+                    cl,
+                    cd,
+                    lpm,
+                    dtab,
+                    dal,
+                    slt,
+                    mut cost,
+                    mut node,
+                    at,
+                    nc,
+                    lim,
+                    ps,
+                    base + tmat[ix],
+                )
+            # a literal then repeat 0 from the next byte, as one step (code -3)
+            if mb != cur and lim >= 3 and p0 > r0
+                q := p0 + 1
+                if d[p0 - r0] == d[q] and d[p0 - r0 + 1] == d[q + 1]
+                    l2 := 2 + match_len(d, p0 - r0 + 2, q + 2, lim - 3)
+                    p1 := q.bit_and(3)
+                    c := lc + trep[(after_lit(st) * 4 + p1) * 4] + lpr[p1 * MAXLEN + l2 - 2]
+                    if c < cost[at + 1 + l2]
+                        cost[at + 1 + l2] = c
+                        node[at + 1 + l2] = -512 + 1 + l2
             at += 1
         # walk back from the end of the window, then code the steps in order
         mut steps := List[int]()
         mut j := at
         while j > 0
             steps.push(j)
-            j -= fl[j]
+            j -= node[j].bit_and(511)
         mut si := steps.len() - 1
         while si >= 0
             tj := steps[si]
-            state = e.emit(d, pos + tj - fl[tj], state, mut reps, fc[tj], fl[tj])
+            l := node[tj].bit_and(511)
+            code := node[tj].shr(9) - 2
+            if code == -3
+                state = e.emit(d, pos + tj - l, state, mut reps, -1, 1)
+                state = e.emit(d, pos + tj - l + 1, state, mut reps, 0, l - 1)
+            else
+                state = e.emit(d, pos + tj - l, state, mut reps, code, l)
             si -= 1
         pos += at
     for _ in 0..5
@@ -1143,7 +1424,55 @@ pub fn decompress(src List[u8], n int) List[u8]
 @test fn len_prices_match_p_mlen()
     p := [((i * 977) % 2000 + 24) for i in 0..PROBS]
     mut out := [0 for _ in 0..4 * MAXLEN]
-    len_prices(p, LEN_MATCH, mut out)
+    mut pre := [0 for _ in 0..512]
+    mut hi := [0 for _ in 0..256]
+    len_prices(p, LEN_MATCH, mut pre, mut hi, mut out)
     for ps in 0..4
         for x in 0..MAXLEN - 1
             assert_eq(out[ps * MAXLEN + x], p_mlen(p, LEN_MATCH, x, ps))
+
+@test fn tree_prices_match_p_tree()
+    p := [((i * 613) % 2000 + 24) for i in 0..PROBS]
+    mut pre := [0 for _ in 0..512]
+    mut out := [0 for _ in 0..300]
+    tree_prices(p, LIT + 768, 8, mut pre, mut out, 20)
+    for v in 0..256
+        assert_eq(out[20 + v], p_tree(p, LIT + 768, 8, v))
+    tree_prices(p, SLOT + 64, 6, mut pre, mut out, 0)
+    for v in 0..64
+        assert_eq(out[v], p_tree(p, SLOT + 64, 6, v))
+
+@test fn p_lit_m_matches_p_lit()
+    p := [((i * 389) % 2000 + 24) for i in 0..PROBS]
+    hb := [slot_of(x).shr(1) for x in 0..256]
+    mut lp := [0 for _ in 0..2048]
+    mut stamp := [0 for _ in 0..512]
+    for v in 0..256
+        lit_path(p, LIT + 3 * 768, v, false, mut lp, 1024, mut stamp, 256, 5)
+        lit_path(p, LIT + 3 * 768, v, true, mut lp, 1024, mut stamp, 0, 5)
+        assert_eq(stamp[256 + v], 5)
+        assert_eq(lp[1024 + 256 + v], p_lit(p, 48, v, 0, false))
+        for mb in [-1, 0, 7, 48, 49, 200, 255, v, v.bit_xor(1), v.bit_xor(128)]
+            assert_eq(p_lit_m(p, lp, hb, 1024, LIT + 3 * 768, v, mb), p_lit(p, 48, v, mb, true))
+
+@test fn step_state_matches_rep_front_and_push()
+    for code in -3..9
+        for st in 0..12
+            mut nr := [0, 0, 0, 0, 11, 22, 33, 44, 0, 0, 0, 0]
+            mut s := after_match(st)
+            if code == -1
+                s = after_lit(st)
+            elif code == -2
+                s = after_short(st)
+            elif code == -3
+                s = after_rep(after_lit(st))
+            elif code < 4
+                s = after_rep(st)
+            assert_eq(step_state(st, mut nr, 1, 2, code), s)
+            mut want := [11, 22, 33, 44]
+            if code >= 0 and code < 4
+                rep_front(mut want, code)
+            elif code >= 4
+                rep_push(mut want, code - 4)
+            for k in 0..4
+                assert_eq(nr[8 + k], want[k])
