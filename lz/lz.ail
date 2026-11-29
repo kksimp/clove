@@ -532,13 +532,14 @@ fn tree_pre(p List[int], base int, nbits int, mut pre List[int], off int)
         m += 1
 
 ## The prefix prices of the nodes on byte v's path through the literal tree at
-## base, as tree_pre would write them, into lp[o + m], and the same path's prices
-## while it follows a match byte equal to v (the matched nodes), into lp[o + 512 + m].
-## Stamps v as filled in window win.
+## base, as tree_pre would write them, into lp[o + m]; with `matched`, instead the
+## same path's prices while it follows a match byte equal to v (the matched nodes),
+## into lp[o + 512 + m]. Stamps v as filled in window win.
 fn lit_path(
     p List[int],
     base int,
     v int,
+    matched bool,
     mut lp List[int],
     o int,
     mut stamp List[int],
@@ -546,19 +547,18 @@ fn lit_path(
     win int,
 )
     stamp[so + v] = win
+    top := if matched then base + 256 else base
+    oo := if matched then o + 512 else o
+    bs := if matched then 256 else 0
     mut m := 1
     mut c := 0
-    mut cm := 0
-    lp[o + 1] = 0
-    lp[o + 513] = 0
+    lp[oo + 1] = 0
     mut i := 7
     while i >= 0
         b := v.shr(i).bit_and(1)
-        c += pb(p, base + m, b)
-        cm += pb(p, base + 256 + b * 256 + m, b)
+        c += pb(p, top + b * bs + m, b)
         m = m * 2 + b
-        lp[o + m] = c
-        lp[o + 512 + m] = cm
+        lp[oo + m] = c
         i -= 1
 
 ## p_lit for a matched literal from lit_path's prices: the matched path down to
@@ -897,9 +897,10 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
     mut tmat := [0 for _ in 0..48]
     mut trep := [0 for _ in 0..192]
     # literal tree prefix prices by previous byte high nibble (tree_pre), filled per
-    # byte on first use in a window (lit_path): lstamp holds the window that filled it
+    # byte on first use in a window (lit_path): lstamp holds the window that filled it,
+    # for the plain paths and from 4096 the matched paths
     mut lit := [0 for _ in 0..16 * 1024]
-    mut lstamp := [-1 for _ in 0..16 * 256]
+    mut lstamp := [-1 for _ in 0..2 * 16 * 256]
     mut win := 0
     while pos < n
         w := OPT.min(n - pos)
@@ -1020,9 +1021,31 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
             cur := d[p0].to_int()
             hn := prevb.shr(4)
             if lstamp[hn * 256 + cur] != win
-                lit_path(e.p, LIT + hn * 768, cur, mut lit, hn * 1024, mut lstamp, hn * 256, win)
+                lit_path(
+                    e.p,
+                    LIT + hn * 768,
+                    cur,
+                    false,
+                    mut lit,
+                    hn * 1024,
+                    mut lstamp,
+                    hn * 256,
+                    win,
+                )
             mut lc := base + tlit[ix]
             if st >= 7
+                if lstamp[4096 + hn * 256 + cur] != win
+                    lit_path(
+                        e.p,
+                        LIT + hn * 768,
+                        cur,
+                        true,
+                        mut lit,
+                        hn * 1024,
+                        mut lstamp,
+                        4096 + hn * 256,
+                        win,
+                    )
                 lc += p_lit_m(e.p, lit, hb, hn * 1024, LIT + hn * 768, cur, mb)
             else
                 lc += lit[hn * 1024 + 256 + cur]
@@ -1300,7 +1323,8 @@ pub fn decompress(src List[u8], n int) List[u8]
     mut lp := [0 for _ in 0..2048]
     mut stamp := [0 for _ in 0..512]
     for v in 0..256
-        lit_path(p, LIT + 3 * 768, v, mut lp, 1024, mut stamp, 256, 5)
+        lit_path(p, LIT + 3 * 768, v, false, mut lp, 1024, mut stamp, 256, 5)
+        lit_path(p, LIT + 3 * 768, v, true, mut lp, 1024, mut stamp, 0, 5)
         assert_eq(stamp[256 + v], 5)
         assert_eq(lp[1024 + 256 + v], p_lit(p, 48, v, 0, false))
         for mb in [-1, 0, 7, 48, 49, 200, 255, v, v.bit_xor(1), v.bit_xor(128)]
