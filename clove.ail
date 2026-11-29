@@ -776,7 +776,7 @@ fn cmd_add(
             return Usage(text: "{tmp} shrank while being copied")
         fs.append_bytes(archive, chunk)?
         at += chunk.len()
-    fs.append_bytes(archive, to_bytes(search.trailer(w.index, w.clens.len(), ents.len())))?
+    fs.append_bytes(archive, to_bytes(search.trailer(w.index, w.clens.len())))?
     fs.remove(tmp)?
     print("{ents.len()} entries, {w.pos} -> {fs.metadata(archive)?.size} bytes")
 
