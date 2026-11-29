@@ -271,10 +271,9 @@ fn bits_of(v int) int
     if t >= 16
         t = t.shr(4)
         n += 4
-    while t > 0
-        t = t.shr(1)
-        n += 1
-    n
+    n + BITS16[t]
+
+BITS16 := [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4]
 
 ## The best step at `pos` for the lazy parser if its gain beats `thr`, packed as
 ## (gain + 512) * 2^40 + code * 512 + length (code as in Enc.emit: 0..3 a repeat,
