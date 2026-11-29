@@ -1,6 +1,6 @@
 #!/bin/bash
 # Clove's container and I/O path: time and peak memory of each command on many small files,
-# many tiny files and one big file, for two builds, with a byte-identity check of the archives.
+# many tiny files and one big text file, for two builds, with a byte-identity check of the archives.
 #   bench-io.sh BASE_CLOVE NEW_CLOVE [AIL_DIR]     two built clove binaries; AIL_DIR (default ../ail) is the corpus source
 # Prints one Markdown table. The last line is `IDENTICAL` or `DIFFERENT (N)`: whether NEW wrote
 # the same archive bytes as BASE and extracted the same trees. HEAVY=1 adds the slow common-word grep.
@@ -12,7 +12,7 @@ cd "$tmp"
 mkdir small && git -C "$ail_dir" archive HEAD | tar -x -C small
 mkdir tiny && for d in $(seq 0 99); do mkdir tiny/d$d; for i in $(seq 0 199); do
   echo "{\"id\": $((d*200+i)), \"name\": \"item-$i\", \"dir\": $d, \"tags\": [\"a\",\"b\"]}" >tiny/d$d/f$i.json; done; done
-tar -cf big.tar small small
+find small -type f -name "*.ail" -o -type f -name "*.md" | sort | xargs cat >big.txt; cat big.txt big.txt >>big.txt.2; mv big.txt.2 big.txt
 cat >tm.py <<'PY'
 import sys, time, resource, subprocess
 t = time.time(); p = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -23,7 +23,8 @@ row() { printf '| %s | %s | %s | %s |\n' "$c" "$1" "$who" "$(python3 tm.py "${@:
 diffs=0
 echo "| corpus | command | build | wall | user s | sys s | peak MB |"
 echo "|---|---|---|---:|---:|---:|---:|"
-for c in small tiny big.tar; do
+for c in small tiny big.txt; do
+  case $c in small) one=small/AGENTS.md;; tiny) one=tiny/d0/f0.json;; *) one=big.txt;; esac
   for who in base new; do
     [ $who = base ] && b=$base || b=$new
     a=$who-$c.clove
@@ -34,7 +35,7 @@ for c in small tiny big.tar; do
     row "describe --json" "$b" describe --json "$a"
     row "t" "$b" t "$a"
     row "x" "$b" x "$a" "x-$who-$c"
-    row "read (one file)" "$b" read "$a" "$("$b" l "$a" | sed -n '/[^\/]$/{s/^ *[0-9]* *[0-9]*  //p;q}')" --out /dev/null
+    row "read (one file)" "$b" read "$a" "$one" --out /dev/null
     row "grep rare" "$b" grep --json --max 100000000 "$a" "zzqqxxnomatch"
     row "grep 'fn main'" "$b" grep --json --max 100000000 "$a" "fn main"
     [ "${HEAVY:-0}" = 1 ] && row "grep 'the'" "$b" grep --json --max 100000000 "$a" "the"
@@ -43,7 +44,9 @@ for c in small tiny big.tar; do
   cmp -s "base-$c.clove" "new-$c.clove" || { echo "DIFFERENT archive: $c"; diffs=$((diffs+1)); }
   diff -rq "x-base-$c" "x-new-$c" >/dev/null || { echo "DIFFERENT extract: $c"; diffs=$((diffs+1)); }
   diff -rq "$c" "x-new-$c/$c" >/dev/null || { echo "DIFFERENT from the source: $c"; diffs=$((diffs+1)); }
-  sed "s/base-$c/A/" "grep-base-$c.json" >g1; sed "s/new-$c/A/" "grep-new-$c.json" >g2
+  # "decoded" counts distinct blocks since the block-major grep, so it is masked
+  sed -e "s/base-$c/A/" -e 's/"decoded": [0-9]*/"decoded": N/' "grep-base-$c.json" >g1
+  sed -e "s/new-$c/A/" -e 's/"decoded": [0-9]*/"decoded": N/' "grep-new-$c.json" >g2
   cmp -s g1 g2 || { echo "DIFFERENT grep output: $c"; diffs=$((diffs+1)); }
 done
 for m in lz max; do
