@@ -140,6 +140,20 @@ fn sample(n int, seed int) List[u8]
         assert(c < NDIST)
         assert(d >= dist_base(c) and d - dist_base(c) < (1).shl(dist_extra(c)))
 
+@test fn code_tables_match_the_codes()
+    lt := len_table()
+    for v in 0..MAXLEN - MINLEN + 1
+        c := len_code(v)
+        assert_eq(lt[v], 257 + c + len_extra(c).shl(9) + (v - len_base(c)).shl(13))
+    dt := dist_table()
+    mut d := 1
+    while d <= WINDOW
+        c := dist_code(d)
+        e := if d <= 1024 then dt[d] else dt[1025 + (d - 1).shr(8)]
+        assert_eq(e, c + dist_extra(c).shl(6) + dist_base(c).shl(11))
+        d += if d < 70000 then 1 else 97
+    assert_eq(dt[1025 + (WINDOW - 1).shr(8)].bit_and(63), dist_code(WINDOW))
+
 @test fn roundtrips_text_and_noise()
     for seed in [1, 2, 3]
         d := sample(50000, seed)
