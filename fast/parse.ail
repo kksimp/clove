@@ -254,8 +254,8 @@ fn parse_into(
                 md = f2.shr(9)
         toks.push(256 + ml - MINLEN)
         dists.push(md)
-        if md != r0
-            if md != r1
+        if md <= 4 or md != r0
+            if md <= 4 or md != r1
                 r2 = r1
             r1 = r0
             r0 = md
@@ -337,8 +337,8 @@ fn parse_into_small(
                 md = f2.shr(9)
         toks.push(256 + ml - MINLEN)
         dists.push(md)
-        if md != r0
-            if md != r1
+        if md <= 4 or md != r0
+            if md <= 4 or md != r1
                 r2 = r1
             r1 = r0
             r0 = md

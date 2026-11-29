@@ -171,14 +171,14 @@ fn encode(tk Toks) List[u8]
             mut dc := REP0
             mut v := le.shr(13)
             mut nx := lk
-            if d == reps[0]
+            if d > 4 and d == reps[0]
                 dc = REP0
-            elif d == reps[1]
+            elif d > 4 and d == reps[1]
                 dc = REP0 + 1
                 reps[1] = reps[0]
                 reps[0] = d
             else
-                if d == reps[2]
+                if d > 4 and d == reps[2]
                     dc = REP0 + 2
                 else
                     de := if d <= 1024 then dt[d] else dt[1025 + (d - 1).shr(8)]
