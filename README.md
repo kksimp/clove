@@ -48,7 +48,9 @@ index: packed with the codec; unpacked, one column after another:
                   (both 0 for a duplicate: its file's)
        per block: varint packed length;  per block: u32 CRC32 of the raw block
        per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits executable filter
-                  (0 none, 1 x86-64, 2 ARM64), bit 6 reserved (0), bit 7 the block holds a NUL byte
+                  (0 none, 1 x86-64, 2 ARM64; 3 is reserved for the data filters' per-segment list),
+                  bit 6 reserved for primed blocks (the block continues the previous block's group),
+                  bit 7 the block holds a NUL byte
 data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it
 ```
 
