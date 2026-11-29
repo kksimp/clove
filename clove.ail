@@ -1320,6 +1320,19 @@ fn find_file(a Archive, name str) int
 
 ## Bytes lo..hi of one file; only the blocks that cover them are decoded.
 fn read_part(archive str, a Archive, name str, lo int, hi int) bytes ! CloveError | fs.IoError
+    mut kept := Kept(first: 0, blocks: [])
+    read_kept(archive, a, name, lo, hi, mut kept)
+
+## `read_part`, using the blocks in `kept` when they cover a batch and keeping the last
+## batch it decodes there.
+fn read_kept(
+    archive str,
+    a Archive,
+    name str,
+    lo int,
+    hi int,
+    mut kept Kept,
+) bytes ! CloveError | fs.IoError
     found := find_file(a, name)
     if found < 0
         return Usage(text: "{name} is not in {archive}")
@@ -1336,10 +1349,11 @@ fn read_part(archive str, a Archive, name str, lo int, hi int) bytes ! CloveErro
     mut g0 := b0
     while g0 < b1
         g1 := (g0 + decode_batch()).min(b1)
-        out := batch_decode(archive, a, g0, g1, true)?
+        if g0 < kept.first or g1 > kept.first + kept.blocks.len()
+            kept = Kept(first: g0, blocks: batch_decode(archive, a, g0, g1, true)?.blocks)
         for i in g0..g1
             bs := i * a.bsize
-            blk := out.blocks[i - g0]
+            blk := kept.blocks[i - kept.first]
             plo := (f.off + lo - bs).max(0)
             phi := (f.off + end - bs).min(blk.len())
             pieces.push(if plo == 0 and phi == blk.len() then blk else blk[plo..phi])
@@ -1807,6 +1821,14 @@ struct Cached
     mtime int
     a Archive
     tl Tail
+    kept Kept
+    memo_name str
+    memo str
+
+## The blocks a read decoded last (`blocks[0]` is block `first`), kept for the next read.
+struct Kept
+    first int
+    blocks List[bytes]
 
 fn no_cache() Cached
     Cached(
@@ -1825,6 +1847,9 @@ fn no_cache() Cached
             engines: [],
         ),
         tl: Tail(ix: search.Index(ok: false, nl: [], text: [], ks: [], offs: []), b: b""),
+        kept: Kept(first: 0, blocks: []),
+        memo_name: "",
+        memo: "",
     )
 
 ## The parsed archive and trailer of `archive`, from the cache when the file has not changed.
@@ -1839,8 +1864,21 @@ fn cached(mut c Cached, archive str) ! CloveError | fs.IoError
     c = no_cache()
     a := load_archive(archive)?
     tl := load_tail(archive, a.offs.len())?
-    c = Cached(ok: true, path: archive, size: m.size, mtime: m.modified_ms, a: a, tl: tl)
+    c = Cached(
+        ok: true,
+        path: archive,
+        size: m.size,
+        mtime: m.modified_ms,
+        a: a,
+        tl: tl,
+        kept: Kept(first: 0, blocks: []),
+        memo_name: "",
+        memo: "",
+    )
 
+## A tool's result as a JSON string literal. `clove_list` and `clove_describe` give the same
+## text while the archive is unchanged, so the last one is kept; `clove_read` keeps the
+## blocks it decoded, so reading the files of one block decodes it once.
 fn call_tool(name str, args Json, mut c Cached) str ! CloveError | fs.IoError
     archive := args.text("archive", "")
     if archive == ""
@@ -1851,27 +1889,34 @@ fn call_tool(name str, args Json, mut c Cached) str ! CloveError | fs.IoError
         and name != "clove_grep"
         return Usage(text: "unknown tool {name}")
     cached(mut c, archive)?
+    if c.memo_name == name
+        return c.memo
     match name
         "clove_list" =>
             mut out := Sink(stream: false, parts: [])
             list_json(archive, c.a, mut out)
-            out.done()
+            c.memo = js(out.done())
+            c.memo_name = name
+            c.memo
         "clove_describe" =>
             mut out := Sink(stream: false, parts: [])
             describe_json(archive, c.a, c.tl.ix, mut out)
-            out.done()
+            c.memo = js(out.done())
+            c.memo_name = name
+            c.memo
         "clove_read" =>
             lo := (args.get("start")?.as_num() else 0.0).to_int()
             hi := (args.get("end")?.as_num() else -1.0).to_int()
             file := args.text("file", "")
-            part := read_part(
+            part := read_kept(
                 archive,
                 c.a,
                 file,
                 lo,
                 if hi < 0 then lo + SERVE_CAP else hi.min(lo + SERVE_CAP),
+                mut c.kept,
             )?
-            part.text()
+            js(part.text())
         "clove_grep" =>
             pat := args.text("pattern", "")
             max := (args.get("max")?.as_num() else 200.0).to_int()
@@ -1885,7 +1930,7 @@ fn call_tool(name str, args Json, mut c Cached) str ! CloveError | fs.IoError
                 max,
                 args.text("file", ""),
             )?
-            grep_json(r, archive, pat)
+            js(grep_json(r, archive, pat))
         _ => return Usage(text: "unknown tool {name}")
 
 fn reply(id str, body str)
@@ -1924,7 +1969,7 @@ fn cmd_serve()
                     continue
                 reply(
                     id,
-                    "\"result\": \{\"content\": [\{\"type\": \"text\", \"text\": {js(out)}}], \"isError\": false}",
+                    "\"result\": \{\"content\": [\{\"type\": \"text\", \"text\": {out}}], \"isError\": false}",
                 )
             "ping" => reply(id, "\"result\": \{}")
             _ => reply(id, "\"error\": \{\"code\": -32601, \"message\": \"method not found\"}")
