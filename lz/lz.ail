@@ -197,10 +197,11 @@ fn match_len(d List[u8], a int, b int, limit int) int
         k += 1
     k
 
-## The longest earlier match for `pos`: (length, distance - 1), length 0 if none.
-fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int)(int, int)
+## The longest earlier match for `pos`, packed as (distance - 1) * 512 + length,
+## length 0 if none. An int, not a tuple: a tuple result is a heap object per call.
+fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int) int
     if pos + MINLEN > n
-        return (0, 0)
+        return 0
     limit := MAXLEN.min(n - pos)
     mut best := 0
     mut bd := 0
@@ -217,7 +218,7 @@ fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int)(i
                     break
         cand = prev[c].to_int()
         tries -= 1
-    (best, bd)
+    bd.shl(9) + best
 
 fn depth_of(level int) int
     if level <= 1
@@ -260,8 +261,8 @@ pub fn compress(d List[u8], level int) List[u8]
     while pos < n
         if not have
             t := find(d, prev, head, pos, n, depth)
-            l1 = t.0
-            d1 = t.1
+            l1 = t.bit_and(511)
+            d1 = t.shr(9)
         have = false
         ps := pos.bit_and(3)
         limit := MAXLEN.min(n - pos)
@@ -299,9 +300,9 @@ pub fn compress(d List[u8], level int) List[u8]
         if l1 >= MINLEN
             if lazy and l1 < 32 and pos + 1 < n
                 t2 := find(d, prev, head, pos + 1, n, depth)
-                if t2.0 > l1 + 1
-                    l1 = t2.0
-                    d1 = t2.1
+                if t2.bit_and(511) > l1 + 1
+                    l1 = t2.bit_and(511)
+                    d1 = t2.shr(9)
                     have = true
             if not have
                 e.bit(IS_MATCH + state * 4 + ps, 1)
