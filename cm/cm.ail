@@ -745,8 +745,10 @@ pub fn decompress_k(src List[u8], n int, exe int) List[u8]
         lo := if j == 0 then w else j * n / k
         outs[j] = dec_part(m, t, a1, a2, buf, mtab, cs, j == 0, src, st[j], st[j + 1], (j + 1) * n / k - lo)
     mut res := List[u8]()
-    for j in 0..k
-        res.extend(if j == 0 then outs[0] else outs[j][w..outs[j].len()])
+    res.extend(outs[0])
+    for j in 1..k
+        oj := outs[j]
+        res.extend(oj[w..oj.len()])
     res
 
 ## Two parts, coded alternately bit by bit on one thread (the same bytes as compress_k(d, exe, 2, 0)).
