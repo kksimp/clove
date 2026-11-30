@@ -20,6 +20,10 @@
 ## and order-1 context. Each nibble bucket carries a check byte, so a hash collision clears
 ## the bucket instead of mixing two contexts' histories. Table sizes grow with
 ## the block (both sides know its length), so small blocks stay cheap.
+##
+## Inside a long, reliable match a byte's bits take a cheaper path while they
+## agree with the match (predict_b): the match model and five histories
+## through two small mixers.
 
 NORD := 8
 NIN := 19
@@ -206,6 +210,9 @@ fn apm_init(nctx int) List[u32]
 ##     O0 160 (256)   NEX 416 (350)   SM 768 (8 x 175 maps)   DT 2176 (1024)
 ##     STR 3200 (4096 stretch)   WF 51072 (32 x 3 final weights)   (7296..51071 unused)
 ##     SQT 51168 (squash of -2047..2047)   LEAN 55263 (4096: (p - 2048) / 4)
+##     the long-match path: STB 75 (12 inputs)   WY 59359 (512 x 12 weights by
+##     the expected bits so far)   WY2 65503 (256 x 12 by the previous byte)
+##     AY 68575 (64 x 33 SSE curves by match context)
 ##
 ## Beside it: `wt` the three mixers' weights (WA, WB, WD below), `t` the history
 ## slots, `a1`/`a2` the SSE curves, `mtab` the match table and `buf` the bytes so far.
@@ -224,7 +231,20 @@ WF := 51072
 SQT := 51168
 LEAN := 55263
 ZERO := 21
-MSIZE := 59359
+MSIZE := 70687
+## The long-match path (see predict_b). A byte takes it when its match is at
+## least BYP bytes long and the match model's slot for its first bit is right
+## with more than CONF/4096; its mixers skip an update within +-SKIPB. It reads
+## the first NB histories (orders 1, 2, 3, 4 and 6): NBIN = 2 * NB + 2 inputs.
+BYP := 12
+CONF := 4000
+SKIPB := 512
+NB := 5
+NBIN := 12
+STB := 75
+WY := 59359
+WY2 := 65503
+AY := 68575
 
 ## Rows of NW weights in `wt`: mixer a's 256 (by c0), b's 1024, d's 1024.
 WA := 0
@@ -274,6 +294,20 @@ fn new_m(n int, exe int) List[int]
     for i in 0..4096
         m[LEAN + i] = (i - 2048) / 4
     m[8] = mix_rate(0)
+    m[STB + NBIN - 1] = 256
+    for r in 0..256
+        m[WY2 + r * NBIN] = 32768
+        for k in 0..NB
+            m[WY2 + r * NBIN + 1 + k] = 16000
+            m[WY2 + r * NBIN + 1 + NB + k] = 4000
+    for r in 0..512
+        m[WY + r * NBIN] = 32768
+        for k in 0..NB
+            m[WY + r * NBIN + 1 + k] = 16000
+            m[WY + r * NBIN + 1 + NB + k] = 4000
+    for r in 0..64
+        for j in 0..33
+            m[AY + r * 33 + j] = squash((j - 16) * 128) * 16
     m
 
 ## Bucket starts of the context models for a new nibble (bit 0 or 4), and the
@@ -310,6 +344,89 @@ fn set_idx(mut m List[int], mut t List[u8], c0 int)
             t[b + 12] = (0).to_u8()
             t[b + 13] = (0).to_u8()
             t[b + 14] = (0).to_u8()
+
+## set_idx for the histories the long-match path reads (0..NB), and for the
+## rest (set_idx_hi). Copies of set_idx's loop: set_idx as the two calls costs
+## 9 instructions a bit more.
+fn set_idx_lo(mut m List[int], mut t List[u8], c0 int)
+    tbits := m[18]
+    bmask := (1).shl(tbits - 4) - 1
+    # HV < 2^28 + 8 (fold) and c0 < 256, so the hash input is below 2^29 and the
+    # product below 2^61: the wrapping operations never wrap.
+    hc := c0.wrapping_mul(40503)
+    for i in 0..NB
+        h := m[HV + i].wrapping_add(hc).wrapping_mul(2654435761)
+        b := h.shr(20).bit_and(bmask).shl(4).wrapping_add(i.shl(tbits))
+        m[BKT + i] = b
+        check := h.shr(44).bit_and(255)
+        if t[b].to_int() != check
+            t[b] = check.to_u8()
+            t[b + 15] = (0).to_u8()
+            t[b + 1] = (0).to_u8()
+            t[b + 2] = (0).to_u8()
+            t[b + 3] = (0).to_u8()
+            t[b + 4] = (0).to_u8()
+            t[b + 5] = (0).to_u8()
+            t[b + 6] = (0).to_u8()
+            t[b + 7] = (0).to_u8()
+            t[b + 8] = (0).to_u8()
+            t[b + 9] = (0).to_u8()
+            t[b + 10] = (0).to_u8()
+            t[b + 11] = (0).to_u8()
+            t[b + 12] = (0).to_u8()
+            t[b + 13] = (0).to_u8()
+            t[b + 14] = (0).to_u8()
+
+fn set_idx_hi(mut m List[int], mut t List[u8], c0 int)
+    tbits := m[18]
+    bmask := (1).shl(tbits - 4) - 1
+    # HV < 2^28 + 8 (fold) and c0 < 256, so the hash input is below 2^29 and the
+    # product below 2^61: the wrapping operations never wrap.
+    hc := c0.wrapping_mul(40503)
+    for i in NB..NORD
+        h := m[HV + i].wrapping_add(hc).wrapping_mul(2654435761)
+        b := h.shr(20).bit_and(bmask).shl(4).wrapping_add(i.shl(tbits))
+        m[BKT + i] = b
+        check := h.shr(44).bit_and(255)
+        if t[b].to_int() != check
+            t[b] = check.to_u8()
+            t[b + 15] = (0).to_u8()
+            t[b + 1] = (0).to_u8()
+            t[b + 2] = (0).to_u8()
+            t[b + 3] = (0).to_u8()
+            t[b + 4] = (0).to_u8()
+            t[b + 5] = (0).to_u8()
+            t[b + 6] = (0).to_u8()
+            t[b + 7] = (0).to_u8()
+            t[b + 8] = (0).to_u8()
+            t[b + 9] = (0).to_u8()
+            t[b + 10] = (0).to_u8()
+            t[b + 11] = (0).to_u8()
+            t[b + 12] = (0).to_u8()
+            t[b + 13] = (0).to_u8()
+            t[b + 14] = (0).to_u8()
+
+## Whether a byte takes the long-match path: a match of at least BYP bytes
+## whose match-model slot for the byte's first bit has been right often.
+fn take_b(m List[int], mlen int, eb int) bool
+    if mlen < BYP
+        return false
+    lb := if mlen < 16 then mlen else 16 + (mlen.wrapping_sub(16).shr(3)).min(15)
+    ebit := eb.shr(7).bit_and(1)
+    p := m[MSM + lb.shl(1).wrapping_add(ebit)].shr(19)
+    q := if ebit == 1 then p else 4096 - p
+    q > CONF
+
+## The buckets the full model needs after the long-match path missed at bit
+## `bitpos` of the byte: at a nibble start all of them, else the histories the
+## long-match path does not hash (see set_idx_lo).
+fn miss_idx(mut m List[int], mut t List[u8], c0 int, bitpos int)
+    if bitpos == 4
+        set_idx(mut m, mut t, c0)
+    elif bitpos < 4
+        set_idx_hi(mut m, mut t, 1)
+    else
+        set_idx_hi(mut m, mut t, c0.shr(bitpos - 4))
 
 ## A slot of a map: a 21-bit probability over a 10-bit hit count. `rate` is the
 ## step for that count (`DT`): fast at first, then settling at 1/limit.
@@ -494,6 +611,151 @@ fn learn(
         em := m[MSM + q.mctx]
         m[MSM + q.mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
 
+## What the long-match path's prediction leaves for its learning, packed:
+## six fields keep it in the caller's frame (with ten it went to the heap).
+struct PredB
+    pr int
+    pmix int
+    sels int
+    dots int
+    js int
+    wm int
+
+## The long-match path: while a byte that take_b chose still agrees with the
+## match's byte, each bit is coded from the match model and the first NB
+## histories alone. Two small mixers (weights by the expected bits so far
+## with the expected bit, and by the previous byte) are averaged in the logit
+## domain, then refined by an SSE curve by match context and by the order-1
+## SSE (shared with the full model). The other histories are neither read nor
+## stepped, and the big mixers, the final mixer, the order-0 SSE and the
+## order-0 model don't learn. Inputs at STB: the match model, NB logits, NB
+## leans, the bias. It costs about half a full bit, and on Silesia it codes
+## those bits smaller than the full model.
+fn predict_b(
+    mut m List[int],
+    t List[u8],
+    a2 List[u32],
+    c0 int,
+    c4 int,
+    bitpos int,
+    mlen int,
+    nib int,
+    eb int,
+) PredB
+    bp := bitpos.bit_and(7)
+    ebit := eb.shr(7 - bp).bit_and(1)
+    lb := if mlen < 16 then mlen else 16 + (mlen.wrapping_sub(16).shr(3)).min(15)
+    mctx := lb.shl(1).wrapping_add(ebit)
+    m[STB] = m[STR + m[MSM + mctx].shr(19)]
+    for i in 0..NB
+        s := t[m[BKT + i].wrapping_add(nib)].to_int()
+        j := SM + i * NSTATES + s
+        m[CUR + i] = j
+        m[NXI + i] = NEX + s * 2
+        p := m[j].shr(19)
+        m[STB + 1 + i] = m[STR + p]
+        li := if s == 0 then ZERO else LEAN + p
+        m[STB + 1 + NB + i] = m[li]
+    sel := c0.shl(1).wrapping_add(ebit).wrapping_mul(NBIN).wrapping_add(WY)
+    sel2 := c4.bit_and(255).wrapping_mul(NBIN).wrapping_add(WY2)
+    mut d := 0
+    mut d2 := 0
+    for k in 0..NBIN
+        x := m[STB + k]
+        d = d.wrapping_add(m[sel + k].wrapping_mul(x))
+        d2 = d2.wrapping_add(m[sel2 + k].wrapping_mul(x))
+    dot1 := (d / 65536).max(-2047).min(2047)
+    dot2 := (d2 / 65536).max(-2047).min(2047)
+    pmix := m[SQT + 2047 + dot1.wrapping_add(dot2).shr(1)]
+    sp := m[STR + pmix].wrapping_add(2048)
+    w := sp.bit_and(127)
+    ja := mctx.wrapping_mul(33).wrapping_add(AY).wrapping_add(sp.shr(7))
+    pa := m[ja].wrapping_mul(128 - w).wrapping_add(m[ja + 1].wrapping_mul(w)).shr(11)
+    j2 := c0.wrapping_add(c4.bit_and(255).shl(8)).wrapping_mul(33).wrapping_add(sp.shr(7))
+    p2 := a2[j2]
+        .to_int()
+        .wrapping_mul(128 - w)
+        .wrapping_add(a2[j2 + 1].to_int().wrapping_mul(w))
+        .shr(11)
+    pr := pmix.wrapping_add(pa).wrapping_add(p2.shl(1)).shr(2).max(1).min(4095)
+    PredB(
+        pr: pr,
+        pmix: pmix,
+        sels: sel.wrapping_add(sel2.shl(20)),
+        dots: dot1.wrapping_add(2048).wrapping_add(dot2.wrapping_add(2048).shl(12)),
+        js: ja.wrapping_add(j2.shl(20)),
+        wm: w.wrapping_add(mctx.shl(8)),
+    )
+
+## Learns bit `y` after predict_b gave `q`.
+fn learn_b(mut m List[int], mut t List[u8], mut a2 List[u32], q PredB, y int, nib int)
+    # Unpacked from PredB: the rows, the two dot products (plus 2048), the
+    # SSE points, the interpolation weight and the match context.
+    sel := q.sels.bit_and(1048575)
+    sel2 := q.sels.shr(20)
+    e1 := y.shl(12).wrapping_sub(m[SQT - 1 + q.dots.bit_and(4095)]).wrapping_mul(MIXLR)
+    e3 := y.shl(12).wrapping_sub(m[SQT - 1 + q.dots.shr(12)]).wrapping_mul(MIXLR)
+    # As in mix_learn: an error within +-SKIPB moves no weight.
+    h1 := if e1 > SKIPB then e1 else 0
+    e := if e1 < -SKIPB then e1 else h1
+    h3 := if e3 > SKIPB then e3 else 0
+    e2 := if e3 < -SKIPB then e3 else h3
+    if e != 0 and e2 != 0
+        for k in 0..NBIN
+            x := m[STB + k]
+            m[sel + k] = m[sel + k].wrapping_add(x.wrapping_mul(e).wrapping_add(32768) / 65536)
+            m[sel2 + k] = m[sel2 + k].wrapping_add(x.wrapping_mul(e2).wrapping_add(32768) / 65536)
+    else
+        if e != 0
+            mix_row_b(mut m, sel, e)
+        if e2 != 0
+            mix_row_b(mut m, sel2, e2)
+    w := q.wm.bit_and(255)
+    mctx := q.wm.shr(8)
+    ja := q.js.bit_and(1048575)
+    j2 := q.js.shr(20)
+    near := if w < 64 then 0 else 1
+    g := y.wrapping_mul(65662)
+    k1 := ja.wrapping_add(near)
+    v := m[k1]
+    m[k1] = v.wrapping_add(g.wrapping_sub(v) / SSERATE)
+    k2 := j2.wrapping_add(near)
+    v2 := a2[k2].to_int()
+    a2[k2] = v2.wrapping_add(g.wrapping_sub(v2) / SSERATE).bit_and(4294967295).to_u32()
+    em := m[MSM + mctx]
+    m[MSM + mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
+    learn_slots_b(mut m, mut t, y, nib)
+
+## One row of the long-match mixers learns error `e`.
+fn mix_row_b(mut m List[int], sel int, e int)
+    for k in 0..NBIN
+        m[sel + k] = m[sel + k].wrapping_add(m[STB + k].wrapping_mul(e).wrapping_add(32768) / 65536)
+
+## learn_slots for the long-match path's NB histories.
+fn learn_slots_b(mut m List[int], mut t List[u8], y int, nib int)
+    if y == 1
+        for i in 0..NB
+            ti := m[BKT + i].wrapping_add(nib)
+            j := m[CUR + i]
+            es := m[j]
+            n := es.bit_and(1023)
+            p := es.shr(10)
+            p2 := p.wrapping_add((2097152 - p).wrapping_mul(m[DT + n]).shr(16))
+            n2 := if n < LIMIT then n.wrapping_add(1) else n
+            m[j] = p2.shl(10).wrapping_add(n2)
+            t[ti] = m[m[NXI + i] + 1].bit_and(255).to_u8()
+    else
+        for i in 0..NB
+            ti := m[BKT + i].wrapping_add(nib)
+            j := m[CUR + i]
+            es := m[j]
+            n := es.bit_and(1023)
+            p := es.shr(10)
+            p2 := p.wrapping_sub(p.wrapping_mul(m[DT + n]).shr(16))
+            n2 := if n < LIMIT then n.wrapping_add(1) else n
+            m[j] = p2.shl(10).wrapping_add(n2)
+            t[ti] = m[m[NXI + i]].bit_and(255).to_u8()
+
 ## The mixers' rate for the byte at `n`: MIXLR + RBOOST at the start of a block,
 ## falling toward MIXLR. predict and learn read it from m[8], set once a byte.
 fn mix_rate(n int) int
@@ -658,7 +920,6 @@ pub fn compress(d List[u8], exe int) List[u8]
     mut a1 := apm_init(256)
     mut a2 := apm_init(65536)
     mut buf := List[u8]()
-    set_idx(mut m, mut t, 1)
     mut out := List[u8]()
     mut x1 := 0
     mut x2 := 4294967295
@@ -669,6 +930,35 @@ pub fn compress(d List[u8], exe int) List[u8]
         mut c0 := 1
         mut nib := 1
         mut bitpos := 0
+        eb := if mlen > 0 then buf[m[6]].to_int().wrapping_add(256) else 0
+        if take_b(m, mlen, eb)
+            # The long-match path while the byte agrees with the match's byte
+            # (see predict_b); from a miss on, the full model.
+            set_idx_lo(mut m, mut t, 1)
+            while bitpos < 8 and eb.shr(8 - bitpos) == c0
+                y := b.shr(7 - bitpos).bit_and(1)
+                qb := predict_b(mut m, t, a2, c0, c4, bitpos, mlen, nib, eb)
+                xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(qb.pr))
+                if y == 1
+                    x2 = xmid
+                else
+                    x1 = xmid.wrapping_add(1)
+                learn_b(mut m, mut t, mut a2, qb, y, nib)
+                while x1.bit_xor(x2).bit_and(4278190080) == 0
+                    out.push(x2.shr(24).to_u8())
+                    x1 = x1.shl(8).bit_and(4294967295)
+                    x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+                c0 = c0.shl(1).wrapping_add(y)
+                nib = nib.shl(1).wrapping_add(y)
+                bitpos += 1
+                if bitpos == 4
+                    nib = 1
+                    if eb.shr(4) == c0
+                        set_idx_lo(mut m, mut t, c0)
+            if bitpos < 8
+                miss_idx(mut m, mut t, c0, bitpos)
+        else
+            set_idx(mut m, mut t, 1)
         while bitpos < 8
             q := predict(mut m, wt, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
             y := b.shr(7 - bitpos).bit_and(1)
@@ -692,7 +982,6 @@ pub fn compress(d List[u8], exe int) List[u8]
                 nib = 1
                 set_idx(mut m, mut t, c0)
         end_byte(mut m, mut buf, mut mtab, b)
-        set_idx(mut m, mut t, 1)
     out.push(x1.shr(24).to_u8())
     out.push(x1.shr(16).bit_and(255).to_u8())
     out.push(x1.shr(8).bit_and(255).to_u8())
@@ -708,7 +997,6 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
     mut a1 := apm_init(256)
     mut a2 := apm_init(65536)
     mut buf := List[u8]()
-    set_idx(mut m, mut t, 1)
     mut pos := 0
     mut x := 0
     for _ in 0..4
@@ -722,6 +1010,35 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
         mut c0 := 1
         mut nib := 1
         mut bitpos := 0
+        eb := if mlen > 0 then buf[m[6]].to_int().wrapping_add(256) else 0
+        if take_b(m, mlen, eb)
+            set_idx_lo(mut m, mut t, 1)
+            while bitpos < 8 and eb.shr(8 - bitpos) == c0
+                qb := predict_b(mut m, t, a2, c0, c4, bitpos, mlen, nib, eb)
+                xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(qb.pr))
+                y := if x <= xmid then 1 else 0
+                if y == 1
+                    x2 = xmid
+                else
+                    x1 = xmid.wrapping_add(1)
+                learn_b(mut m, mut t, mut a2, qb, y, nib)
+                while x1.bit_xor(x2).bit_and(4278190080) == 0
+                    x1 = x1.shl(8).bit_and(4294967295)
+                    x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+                    nb := if pos < src.len() then src[pos].to_int() else 0
+                    x = x.shl(8).bit_and(4294967295).bit_or(nb)
+                    pos += 1
+                c0 = c0.shl(1).wrapping_add(y)
+                nib = nib.shl(1).wrapping_add(y)
+                bitpos += 1
+                if bitpos == 4
+                    nib = 1
+                    if eb.shr(4) == c0
+                        set_idx_lo(mut m, mut t, c0)
+            if bitpos < 8
+                miss_idx(mut m, mut t, c0, bitpos)
+        else
+            set_idx(mut m, mut t, 1)
         while bitpos < 8
             q := predict(mut m, wt, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
             xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(q.pr))
@@ -744,7 +1061,6 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
                 nib = 1
                 set_idx(mut m, mut t, c0)
         end_byte(mut m, mut buf, mut mtab, c0.wrapping_sub(256))
-        set_idx(mut m, mut t, 1)
     buf
 
 @test fn state_machine_is_closed_and_numbered()
