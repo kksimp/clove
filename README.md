@@ -29,6 +29,35 @@ Blocks compress and decode on every core. `-t N` with any command caps the
 threads at N (1 to 64; `AIL_THREADS=N` does the same); the archive's bytes do not
 depend on it.
 
+## Levels
+
+`-1` to `-9` pick an engine, a block size and the engine's own level (`ladder` in clove.ail);
+`-b` still overrides the block. On the 15-file Linux bench corpus (`tools/corpus-linux.sh`,
+191 MB, 22 MB of it incompressible), 4 cores, main fc730de, 2026-11-30, each level is smaller
+than the one below it:
+
+| level | engine, block, engine level | bytes | CPU s | wall s | decode CPU s |
+|---|---|---:|---:|---:|---:|
+| -1 | fast, 1 MB, parse 1 | 65,233,295 | 5.0 | 3.9 | 1.7 |
+| -2 | fast, 1 MB, parse 2 | 61,637,695 | 6.2 | 2.5 | 1.8 |
+| -3 | fast, 1 MB, parse 3 (`-m fast`, the default) | 59,796,097 | 9.6 | 3.7 | 1.7 |
+| -4 | lz, 4 MB, level 4 | 55,468,148 | 20.9 | 8.9 | 4.6 |
+| -5 | opt, 4 MB, depth 4 | 53,223,424 | 55.1 | 20.4 | 3.9 |
+| -6 | opt, 4 MB, depth 32 (`-m opt`) | 51,352,318 | 91.3 | 31.1 | 3.9 |
+| -7 | opt, 16 MB, depth 32 | 50,530,305 | 108.9 | 109.4 | 3.5 |
+| -8 | max, 4 MB (`-m max`) | 46,074,505 | 257.9 | 90.4 | 270.0 |
+| -9 | max, 16 MB | 45,624,184 | 251.6 | 253.5 | 260.8 |
+
+Settings measured and left off the ladder: `-m lz` (level 5, 1 MB: 56,370,282 bytes, 20.7
+CPU s), lz level 2 at 1 MB (57,757,329, 12.7), lz level 6 at 4 MB (54,900,241, 33.2), opt
+depth 8 and 16 at 4 MB (52,415,940, 66.7 and 51,683,697, 81.1).
+
+-7 and -9 cost about the CPU of the level below them, but on inputs under 64 MB they use
+fewer cores (one 16 MB block per core), so their wall time is about three times longer here.
+On one 84 MB input (dict, xml, pkgdb, table and logs joined; main 221e33b) -7 was 2.9% smaller
+than `-m opt` (11,933,705 against 12,293,099 bytes) at 33 s against 15 s wall, where 7z -mx9
+is 11,723,191 bytes in 31 s.
+
 ## Archive format (`CLV7`)
 
 Fixed-width integers are little-endian; `varint` is unsigned LEB128 (at most 8 bytes).
@@ -101,13 +130,13 @@ all decode the index); stored when neither shrinks it. A packed index may expand
 which bounds what a damaged length can make a reader allocate; every field is range-checked and the
 CRC covers the whole index, so a damaged archive gives `clove.format`, never a trap.
 
-Blocks (default 1 MB for fast, 4 MB for max) are independent, so `a`, `x`, `t` and `read` work one block per
+Blocks (default 1 MB for fast and lz, 4 MB for opt and max) are independent, so `a`, `x`, `t` and `read` work one block per
 core with `par for`, reading only the bytes they need, and `read FILE --range A:B` decodes only the blocks it needs.
 A block of bytes that look incompressible (random, already compressed) is stored without going
 through an engine (`probe/probe.ail`). In max mode a block cm would code barely smaller
 than fast is coded with fast, which costs a twentieth of cm's time to compress and a hundredth
 to decode (`pick/pick.ail`): a sample of eight 16 KB slices is coded with both engines, and
-when cm's gain on it is under `--trade PCT` percent (default 1) the block goes to fast; from
+when cm's gain on it is under `--trade PCT` percent (default 3) the block goes to fast; from
 10% cm runs alone; in between both run and the smaller is kept. `--trade 0` never skips cm, so
 the archive is never bigger than plain max. The engine byte records the codec per block, so
 the reader needs nothing new. A symbolic link is stored as

@@ -51,11 +51,12 @@ BATCH_OPT := 67108864
 
 BLOCK_FAST := 1048576
 ## Max mode's default trade (`--trade PCT`, pick.ail): a block is coded with fast when cm
-## is predicted to be under this many percent smaller (Kaleb, 2026-11-29: 1%).
-TRADE := 1
+## is predicted to be under this many percent smaller (Kaleb, 2026-11-30: 3%; 2026-11-29: 1%).
+TRADE := 3
 ## A block shorter than this is packed with every engine and keeps the smallest result.
 SMALL_BLOCK := 65536
 BLOCK_MAX := 4194304
+BLOCK_BIG := 16777216
 MAX_BLOCK := 1073741824
 MAX_SIZE := 281474976710656
 ## A packed index may expand at most this much (writer and reader agree), which bounds
@@ -66,13 +67,14 @@ MAX_MTIME := 18014398509481984
 
 USAGE := """
     usage: clove COMMAND ...
-      a [-m fast|opt|max | -1..-9] [-b BLOCK_KB] [--trade PCT] [-x PATTERN]... ARCHIVE PATH...
-                                        add (fast: LZ + tANS, 1 MB blocks; opt: LZ parsed
-                                        optimally, range coded; max: context mixing, 4 MB blocks)
-                                        -1..-3 is fast, -4..-7 opt, -8..-9 max; -x skips names
+      a [-m fast|lz|opt|max | -1..-9] [-b BLOCK_KB] [--trade PCT] [-x PATTERN]... ARCHIVE PATH...
+                                        add (fast: LZ + tANS, 1 MB blocks; lz: LZ, range coded,
+                                        1 MB; opt: LZ parsed optimally, 4 MB; max: context
+                                        mixing, 4 MB); -1..-3 fast, -4 lz, -5..-7 opt (-7 in
+                                        16 MB blocks), -8 max, -9 max in 16 MB; -x skips names
                                         matching a shell pattern (*, ?), such as -x '*.o' -x .git;
                                         --trade: max codes a block with fast when cm looks under
-                                        PCT% smaller (default 1; 0 never, so never bigger than max)
+                                        PCT% smaller (default 3; 0 never, so never bigger than max)
       c FILE [OUT]                      one file to OUT (default FILE.clove), the gzip way
       d FILE.clove [DIR]                the same as x
       x [--in-place] ARCHIVE [DIR]      extract into DIR (default .); --in-place gives the archive's
@@ -179,23 +181,35 @@ fn raw_len(size int, bsize int, i int) int
 ## `engine` is 1 (max: cm), 2 (lz level 5), 3 (opt: lz level 9, coded as lz) or 4 (fast).
 ## `kinds[i]` is the executable filter of the file at block i's first byte, a hint beside
 ## the one chosen from the block's content (exe.choose).
-## The opt engine's search depths: CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP override the
-## defaults (32 and 8), for benchmarks only.
-fn opt_depths()(int, int)
-    depth := (env.get("CLOVE_OPT_DEPTH") else "32").to_int() else 32
-    skip := (env.get("CLOVE_OPT_SKIP") else "8").to_int() else 8
-    (depth, skip)
+## `depth` is the engine's own setting from the level (see `ladder`): fast's parse level,
+## lz's level or opt's search depth; 0 is the engine's default (fast 3, lz 5, opt 32).
+## For benchmarks only: CLOVE_LEVEL overrides it, and CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP
+## override opt's depths (skip defaults to a quarter of the depth).
+fn opt_depths(depth int)(int, int)
+    dflt := if depth > 0 then depth else 32
+    d := (env.get("CLOVE_OPT_DEPTH") else "{dflt}").to_int() else dflt
+    sdflt := (d / 4).max(1)
+    skip := (env.get("CLOVE_OPT_SKIP") else "{sdflt}").to_int() else sdflt
+    (d, skip)
 
 ## One block through the engine; `kind` is its executable filter (cm models machine code).
 ## `scr`: the opt engine's match-finder tables, reused across the blocks of one thread.
-fn code(src List[u8], engine int, kind int, odepth int, oskip int, mut scr lz.OptScratch) List[u8]
+fn code(
+    src List[u8],
+    engine int,
+    kind int,
+    fdepth int,
+    odepth int,
+    oskip int,
+    mut scr lz.OptScratch,
+) List[u8]
     if engine == 1
         return cm.compress(src, kind)
     if engine == 4
-        return fast.compress(src, 8)
+        return fast.compress_level(src, fdepth)
     if engine == 3
         return lz.compress_tuned_in(src, odepth, oskip, mut scr)
-    lz.compress(src, 5)
+    lz.compress(src, fdepth)
 
 ## Percent of the unfiltered size the delta-filtered sample must code under in the trial
 ## for an lz engine to take the stride. Calibrated on the bench corpus: image blocks trial
@@ -289,18 +303,21 @@ fn plan(blk List[u8], engine int, hint int) List[int]
         push_seg(mut pl, hi - los[q], codes[q])
     pl
 
-## For cm: drops delta runs whose sample repeats much (filt.repetitive): cm's order-n
-## contexts already model that data, so coding the block twice would buy nothing.
-fn cm_runs(blk List[u8], pl List[int]) List[int]
-    mut out := List[int]()
+## For cm (max): each delta run is settled by filt.cm_keeps from counts. Two plans come
+## back: the undecided runs filtered, then unfiltered. They are the same when no run is
+## undecided, and only then is the block coded once.
+fn cm_runs(blk List[u8], pl List[int]) List[List[int]]
+    mut on := List[int]()
+    mut off := List[int]()
     mut lo := 0
     for j in 0..pl.len() / 2
         len := pl[2 * j]
         c := pl[2 * j + 1]
-        keep := c.bit_and(15) != 3 or not filt.repetitive(blk[lo..lo + len])
-        push_seg(mut out, len, if keep then c else 0)
+        v := if c.bit_and(15) == 3 then filt.cm_keeps(blk[lo..lo + len], c.shr(4)) else 1
+        push_seg(mut on, len, if v > 0 then c else 0)
+        push_seg(mut off, len, if v == 1 then c else 0)
         lo += len
-    out
+    [on, off]
 
 ## For fast: keeps the delta runs that filt.lz_keeps passes, judged from counts alone,
 ## so fast codes each block once.
@@ -479,8 +496,10 @@ struct Coded
 fn code_block(
     blk List[u8],
     pl List[int],
+    alt List[int],
     engine int,
     trade int,
+    fdepth int,
     odepth int,
     oskip int,
     mut scr lz.OptScratch,
@@ -501,19 +520,20 @@ fn code_block(
                 cm_kind(pl),
                 trade,
                 small,
+                fdepth,
                 odepth,
                 oskip,
                 mut used,
                 mut scr,
             ))
         else
-            w = code_list(blk, engine, 0, trade, small, odepth, oskip, mut used, mut scr)
+            w = code_list(blk, engine, 0, trade, small, fdepth, odepth, oskip, mut used, mut scr)
         if w.len() < n
             blen = w.len()
             best = Coded(payload: bytes.from_list(w), eng: codec_of(used) + (if f then 48 else 0))
-    # cm codes the block both ways when it holds delta runs.
-    if engine == 1 and not small and has_delta(pl)
-        p2 := no_delta(pl)
+    # cm codes the block both ways when a delta run is undecided (`alt` differs).
+    if engine == 1 and not small and alt != pl
+        p2 := alt
         f2 := has_filter(p2)
         mut used2 := engine
         mut w2 := List[u8]()
@@ -538,10 +558,19 @@ CM_EDGE := 3
 ## block slow to decode; cm's model tables cost about 150 MB, once per archive.
 ## max: pick.ail codes the block with fast first and runs cm only when cm is predicted to
 ## beat fast by more than `trade` percent.
-fn code_src(src List[u8], engine int, kind int, trade int, small bool, odepth int, oskip int) Coded
+fn code_src(
+    src List[u8],
+    engine int,
+    kind int,
+    trade int,
+    small bool,
+    fdepth int,
+    odepth int,
+    oskip int,
+) Coded
     mut used := engine
     mut scr := lz.opt_scratch()
-    c := code_list(src, engine, kind, trade, small, odepth, oskip, mut used, mut scr)
+    c := code_list(src, engine, kind, trade, small, fdepth, odepth, oskip, mut used, mut scr)
     Coded(payload: bytes.from_list(c), eng: codec_of(used))
 
 ## `code_src` as a list, with the engine used in `used`.
@@ -551,6 +580,7 @@ fn code_list(
     kind int,
     trade int,
     small bool,
+    fdepth int,
     odepth int,
     oskip int,
     mut used int,
@@ -571,11 +601,13 @@ fn code_list(
     if engine == 1
         return pick.code(src, kind, trade, mut used)
     used = engine
-    code(src, engine, kind, odepth, oskip, mut scr)
+    code(src, engine, kind, fdepth, odepth, oskip, mut scr)
 
-fn pack(data bytes, bsize int, engine int, trade int, kinds List[int]) Packed
+fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]) Packed
     nb := nblocks(data.len(), bsize)
-    od := opt_depths()
+    lvl := (env.get("CLOVE_LEVEL") else "{depth}").to_int() else depth
+    od := opt_depths(lvl)
+    fdepth := if lvl > 0 then lvl else if engine == 2 then 5 else 3
     # Locals, not `od.0` in the loop: a field access there makes `par for` run in order (conc.par.13).
     odepth := od.0
     oskip := od.1
@@ -599,21 +631,18 @@ fn pack(data bytes, bsize int, engine int, trade int, kinds List[int]) Packed
             hint := kinds[i]
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
-            # Filters are chosen per segment from content (plan). fast settles each delta
-            # run from counts and opt with a quick trial, and both code the block once; cm
-            # codes it with and without its delta runs.
+            # Filters are chosen per segment from content (plan). fast and cm settle each
+            # delta run from counts and opt with a quick trial; each codes the block once,
+            # except cm on a block with an undecided run.
             pl0 := plan(blk, engine, hint)
-            # cm: runs that repeat much are dropped, and a block with delta beside other
-            # data takes the whole-block trial before cm codes it both ways.
-            pc := if engine == 1 then cm_runs(blk, pl0) else pl0
-            pl := if engine != 1 then trial(
-                blk,
-                pl0,
-                engine,
-            ) else if has_delta(pc) and pc.len() > 2 then whole_trial(blk, pc) else pc
+            # cm: runs are settled from counts (cm_runs); `alt` is the plan with the
+            # undecided runs unfiltered, the same as `pl` when none is undecided.
+            cr := if engine == 1 then cm_runs(blk, pl0) else [pl0, pl0]
+            pl := if engine != 1 then trial(blk, pl0, engine) else cr[0]
+            alt := cr[1]
             # The block is stored as a slice of `data` unless coding shrinks it; no copy of
             # it is held through the engine call.
-            r := code_block(blk, pl, engine, trade, odepth, oskip, mut scr)
+            r := code_block(blk, pl, alt, engine, trade, fdepth, odepth, oskip, mut scr)
             engs[i] = r.eng
             parts[i] = if r.eng == 0 then data[s..e] else r.payload
             i = next.add(1)
@@ -1331,6 +1360,7 @@ struct Writer
     bsize int
     engine int
     trade int
+    depth int
     buf List[u8]
     pos int
     flushed int
@@ -1355,7 +1385,7 @@ fn Writer.room(self) int
 ## appends the packed blocks to the temporary file one by one.
 fn Writer.pack_out(mut self, data bytes) ! fs.IoError
     nb := nblocks(data.len(), self.bsize)
-    p := pack(data, self.bsize, self.engine, self.trade, self.kinds[0..nb])
+    p := pack(data, self.bsize, self.engine, self.trade, self.depth, self.kinds[0..nb])
     for q in p.parts
         fs.append_bytes(self.tmp, q)?
     self.clens.extend(p.clens)
@@ -1648,6 +1678,7 @@ fn cmd_add(
     bsize int,
     engine int,
     trade int,
+    depth int,
     skip List[str],
     say int,
 ) ! CloveError | fs.IoError
@@ -1660,6 +1691,7 @@ fn cmd_add(
         bsize: bsize,
         engine: engine,
         trade: trade,
+        depth: depth,
         buf: [],
         pos: 0,
         flushed: 0,
@@ -3240,12 +3272,12 @@ fn mb_per_s(n int, ms int) str
     mbs := n.to_float() / 1048576.0 / (ms.to_float() / 1000.0)
     "{mbs:.2}"
 
-fn cmd_bench(path str, bsize int, engine int, trade int) ! CloveError | fs.IoError
+fn cmd_bench(path str, bsize int, engine int, trade int, depth int) ! CloveError | fs.IoError
     data := fs.read_bytes(path)?
     nb := nblocks(data.len(), bsize)
     kind := exe.detect(data)
     t0 := time.now_ms()
-    p := pack(data, bsize, engine, trade, [kind for _ in 0..nb])
+    p := pack(data, bsize, engine, trade, depth, [kind for _ in 0..nb])
     mut all := List[u8]()
     for q in p.parts
         all.extend(byte_list(q))
@@ -3276,6 +3308,7 @@ struct Opts
     bsize int
     engine int
     trade int
+    depth int
     json bool
     lo int
     hi int
@@ -3290,11 +3323,39 @@ struct Opts
     in_place bool
     quiet bool
 
+## The default block of an engine when neither -b nor a level sets one.
+fn block_of(engine int) int
+    if engine == 1 or engine == 3 then BLOCK_MAX else BLOCK_FAST
+
+## Level -1..-9 as (engine, block, level); the third value is the engine's own setting:
+## fast's parse level (1 to 3), lz's level (1 to 6), opt's search depth (its skip is a
+## quarter of it); 0 is the engine's default (fast 3, lz 5, opt 32). On the bench corpus
+## each level is smaller than the one below it and costs more CPU (-9 costs what -8 does).
+fn ladder(lvl int)(int, int, int)
+    if lvl <= 1
+        return (4, BLOCK_FAST, 1)
+    if lvl == 2
+        return (4, BLOCK_FAST, 2)
+    if lvl == 3
+        return (4, BLOCK_FAST, 3)
+    if lvl == 4
+        return (2, BLOCK_MAX, 4)
+    if lvl == 5
+        return (3, BLOCK_MAX, 4)
+    if lvl == 6
+        return (3, BLOCK_MAX, 32)
+    if lvl == 7
+        return (3, BLOCK_BIG, 32)
+    if lvl == 8
+        return (1, BLOCK_MAX, 0)
+    (1, BLOCK_BIG, 0)
+
 fn parse(args List[str]) Opts ! CloveError
     mut o := Opts(
         bsize: 0,
         engine: 4,
         trade: TRADE,
+        depth: 0,
         json: false,
         lo: 0,
         hi: -1,
@@ -3309,6 +3370,7 @@ fn parse(args List[str]) Opts ! CloveError
         in_place: false,
         quiet: false,
     )
+    mut lvbsize := 0
     mut i := 0
     while i < args.len()
         a := args[i]
@@ -3383,14 +3445,16 @@ fn parse(args List[str]) Opts ! CloveError
             and a.starts_with("-")
             and a.chars()[1].code() >= 49
             and a.chars()[1].code() <= 57
-            lvl := a.chars()[1].code() - 48
-            o.engine = if lvl <= 3 then 4 else if lvl <= 7 then 3 else 1
+            lv := ladder(a.chars()[1].code() - 48)
+            o.engine = lv.0
+            lvbsize = lv.1
+            o.depth = lv.2
             i += 1
         else
             o.words.push(a)
             i += 1
     if o.bsize == 0
-        o.bsize = if o.engine == 1 then BLOCK_MAX else BLOCK_FAST
+        o.bsize = if lvbsize > 0 then lvbsize else block_of(o.engine)
     if o.bsize < 4096 or o.bsize > MAX_BLOCK
         return Usage(text: "the block is 4 KB to 1 GB")
     o
@@ -3412,7 +3476,7 @@ fn main() !
     match args[0]
         "a" =>
             require(w, 2, "a needs ARCHIVE and PATH...")?
-            cmd_add(w[0], w[1..], o.bsize, o.engine, o.trade, o.skip, say)?
+            cmd_add(w[0], w[1..], o.bsize, o.engine, o.trade, o.depth, o.skip, say)?
         "x" =>
             require(w, 1, "x needs ARCHIVE")?
             if o.in_place
@@ -3437,14 +3501,14 @@ fn main() !
         "c" =>
             require(w, 1, "c needs FILE")?
             out := if w.len() > 1 then w[1] else "{w[0]}.clove"
-            cmd_add(out, [w[0]], o.bsize, o.engine, o.trade, o.skip, say)?
+            cmd_add(out, [w[0]], o.bsize, o.engine, o.trade, o.depth, o.skip, say)?
         "d" =>
             require(w, 1, "d needs FILE.clove")?
             cmd_extract(w[0], if w.len() > 1 then w[1] else ".", say)?
         "serve" => cmd_serve()
         "bench" =>
             require(w, 1, "bench needs FILE")?
-            cmd_bench(w[0], o.bsize, o.engine, o.trade)?
+            cmd_bench(w[0], o.bsize, o.engine, o.trade, o.depth)?
         _ => print(USAGE)
 
 ## Archive-level tests. They write under target/clove-test (git-ignored).
@@ -3476,7 +3540,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         root := "{TEST_DIR}/rt{engine}"
         make_tree("{root}/in")?
         arc := "{root}/t.clove"
-        cmd_add(arc, ["{root}/in"], 4096, engine, TRADE, [], SAY_QUIET)?
+        cmd_add(arc, ["{root}/in"], 4096, engine, TRADE, 0, [], SAY_QUIET)?
         cmd_test(arc, SAY_QUIET)?
         cmd_extract(arc, "{root}/out", SAY_QUIET)?
         for f in ["empty.txt", "src/one.txt", "src/deep/big.bin", "src/deep/er/exact.bin"]
@@ -3498,7 +3562,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     root := "{TEST_DIR}/excl"
     make_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, ["*.bin"], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, ["*.bin"], SAY_QUIET)?
     a := load_archive(arc)?
     for f in a.files
         assert(not f.name.ends_with(".bin"))
@@ -3514,7 +3578,7 @@ fn same_file(a str, b str) bool ! fs.IoError
             text = "{text}file {k} line {l} {if l == k then "needle" else "hay"}\n"
         fs.write_text("{root}/in/f{k:0>2}.txt", text)?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 2, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 2, TRADE, 0, [], SAY_QUIET)?
     a := load_archive(arc)?
     assert(a.offs.len() < 20)
     r := run_grep(arc, "needle", false, false, 100, "")?
@@ -3539,7 +3603,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     fs.write_text("{root}/in/a.txt", "x needle")?
     fs.write_text("{root}/in/b.txt", "needle one\nneedle two\n")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     r := run_grep(arc, "needle", false, false, 100, "")?
     assert_eq(r.hits.len(), 3)
     assert(r.hits[0].file.ends_with("a.txt"))
@@ -3557,7 +3621,7 @@ fn same_file(a str, b str) bool ! fs.IoError
         lines.push("row {i} alpha beta gamma delta\n")
     fs.write_text("{root}/in/a.txt", lines.join("").slice(0, 80 * 4096))?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     absent := run_grep(arc, "zqxjvkwq", false, false, 100, "")?
     assert(absent.indexed)
     assert_eq(absent.hits.len(), 0)
@@ -3583,7 +3647,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     bin.extend(b"find me too".to_list())
     fs.write_bytes("{root}/in/z.zz", bytes.from_list(bin))?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     a := load_archive(arc)?
     assert_eq(a.offs.len(), 82)
     r := run_grep(arc, "needle", false, false, 100, "")?
@@ -3603,7 +3667,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     root := "{TEST_DIR}/range"
     make_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in/src/deep/big.bin"], 4096, 2, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in/src/deep/big.bin"], 4096, 2, TRADE, 0, [], SAY_QUIET)?
     whole := fs.read_bytes("{root}/in/src/deep/big.bin")?
     name := "{root}/in/src/deep/big.bin"
     los := [0, 4095, 4096, 8191, 69999, 0, 100]
@@ -3617,7 +3681,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     root := "{TEST_DIR}/bad"
     make_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in/src"], 4096, 2, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in/src"], 4096, 2, TRADE, 0, [], SAY_QUIET)?
     good := fs.read_bytes(arc)?
     a0 := parse_archive(good, "good")?
     last := a0.offs.len() - 1
@@ -3733,7 +3797,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     fs.symlink("one.txt", "{root}/in/src/link") else err
         linked = false
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     cmd_extract(arc, "{root}/out", SAY_QUIET)?
     o := "{root}/out/{root}/in"
     assert_eq(fs.metadata("{o}/src/tool.sh")?.modified_ms, 1600000000000)
@@ -3797,7 +3861,7 @@ fn same_file(a str, b str) bool ! fs.IoError
     fs.write_bytes("{root}/prog", bytes.from_list(prog))?
     for engine in [4, 2, 1]
         arc := "{root}/p{engine}.clove"
-        cmd_add(arc, ["{root}/prog"], 4096, engine, TRADE, [], SAY_QUIET)?
+        cmd_add(arc, ["{root}/prog"], 4096, engine, TRADE, 0, [], SAY_QUIET)?
         a := parse_archive(fs.read_bytes(arc)?, arc)?
         assert_eq(a.engines[0].shr(4).bit_and(3), 3)
         cmd_extract(arc, "{root}/out{engine}", SAY_QUIET)?
@@ -3878,7 +3942,7 @@ fn calls(n int, seed int) List[u8]
     fs.write_bytes("{root}/m", bytes.from_list(b))?
     for engine in [4, 3, 2, 1]
         arc := "{root}/m{engine}.clove"
-        cmd_add(arc, ["{root}/m"], 262144, engine, TRADE, [], SAY_QUIET)?
+        cmd_add(arc, ["{root}/m"], 262144, engine, TRADE, 0, [], SAY_QUIET)?
         cmd_extract(arc, "{root}/out{engine}", SAY_QUIET)?
         assert(same_file("{root}/m", "{root}/out{engine}/{root}/m")?)
 
@@ -3906,7 +3970,7 @@ fn calls(n int, seed int) List[u8]
     fs.set_mode("{root}/in/a/x.txt", 420)?
     fs.set_mode("{root}/in/b/x.txt", 384)?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     a := load_archive(arc)?
     mut dups := 0
     for f in a.files
@@ -3963,8 +4027,8 @@ fn calls(n int, seed int) List[u8]
     fs.make_dir("{root}/copy/a")?
     for f in ["x.txt", "e0", "big.bin"]
         fs.write_bytes("{root}/copy/a/{f}", fs.read_bytes("{root}/in/a/{f}")?)?
-    cmd_add("{root}/one.clove", ["{root}/in/a"], 4096, 4, TRADE, [], SAY_QUIET)?
-    cmd_add("{root}/two.clove", ["{root}/in/a", "{root}/copy/a"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add("{root}/one.clove", ["{root}/in/a"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
+    cmd_add("{root}/two.clove", ["{root}/in/a", "{root}/copy/a"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     one := fs.metadata("{root}/one.clove")?.size
     two := fs.metadata("{root}/two.clove")?.size
     assert(two * 100 < one * 101 + 100 * 60)
@@ -4048,7 +4112,7 @@ fn calls(n int, seed int) List[u8]
     for t in [1, 2, 4]
         task.set_threads(t)
         arc := "{root}/t{t}.clove"
-        cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+        cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
         arcs.push(arc)
         cmd_extract(arc, "{root}/out{t}", SAY_QUIET)?
         o := "{root}/out{t}/{root}/in"
@@ -4067,7 +4131,7 @@ fn calls(n int, seed int) List[u8]
     fs.set_mode("{root}/in/a.txt", 420)?
     arc := "{root}/t.clove"
     # The same directory twice: the archive names every path twice.
-    cmd_add(arc, ["{root}/in", "{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in", "{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     cmd_extract(arc, "{root}/out", SAY_QUIET)?
     o := "{root}/out/{root}/in"
     assert_eq(fs.read_text("{o}/a.txt")?, "one\n")
@@ -4076,7 +4140,7 @@ fn calls(n int, seed int) List[u8]
     cmd_extract(arc, "{root}/out", SAY_QUIET)?
     assert_eq(fs.mode("{o}/a.txt")?.bit_and(511), 420)
     arc2 := "{root}/t2.clove"
-    cmd_add(arc2, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc2, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     fs.set_mode("{o}/a.txt", 384)?
     cmd_extract(arc2, "{root}/out", SAY_QUIET)?
     assert_eq(fs.mode("{o}/a.txt")?.bit_and(511), 420)
@@ -4118,7 +4182,7 @@ fn inplace_same(a str, b str, linked bool) ! fs.IoError
     root := "{TEST_DIR}/inplace"
     linked := inplace_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     cmd_extract(arc, "{root}/plain", SAY_QUIET)?
     assert(load_archive(arc)?.offs.len() > 12)
     assert(inplace_run(arc, "{root}/out", 4, -1, SAY_QUIET)?)
@@ -4132,7 +4196,7 @@ fn inplace_same(a str, b str, linked bool) ! fs.IoError
     root := "{TEST_DIR}/inplace2"
     linked := inplace_tree("{root}/in")?
     arc := "{root}/t.clove"
-    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, [], SAY_QUIET)?
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
     cmd_extract(arc, "{root}/plain", SAY_QUIET)?
     whole := fs.read_bytes(arc)?
     a := load_archive(arc)?
@@ -4177,7 +4241,7 @@ fn inplace_same(a str, b str, linked bool) ! fs.IoError
     fs.write_bytes("{root}/img", bytes.from_list(px))?
     for engine in [4, 3, 2, 1]
         arc := "{root}/d{engine}.clove"
-        cmd_add(arc, ["{root}/img"], 16384, engine, TRADE, [], SAY_QUIET)?
+        cmd_add(arc, ["{root}/img"], 16384, engine, TRADE, 0, [], SAY_QUIET)?
         a := parse_archive(fs.read_bytes(arc)?, arc)?
         assert_eq(a.engines[0].shr(4).bit_and(3), 3)
         cmd_extract(arc, "{root}/out{engine}", SAY_QUIET)?
