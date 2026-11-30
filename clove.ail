@@ -290,18 +290,21 @@ fn plan(blk List[u8], engine int, hint int) List[int]
         push_seg(mut pl, hi - los[q], codes[q])
     pl
 
-## For cm: drops delta runs whose sample repeats much (filt.repetitive): cm's order-n
-## contexts already model that data, so coding the block twice would buy nothing.
-fn cm_runs(blk List[u8], pl List[int]) List[int]
-    mut out := List[int]()
+## For cm (max): each delta run is settled by filt.cm_keeps from counts. Two plans come
+## back: the undecided runs filtered, then unfiltered. They are the same when no run is
+## undecided, and only then is the block coded once.
+fn cm_runs(blk List[u8], pl List[int]) List[List[int]]
+    mut on := List[int]()
+    mut off := List[int]()
     mut lo := 0
     for j in 0..pl.len() / 2
         len := pl[2 * j]
         c := pl[2 * j + 1]
-        keep := c.bit_and(15) != 3 or not filt.repetitive(blk[lo..lo + len])
-        push_seg(mut out, len, if keep then c else 0)
+        v := if c.bit_and(15) == 3 then filt.cm_keeps(blk[lo..lo + len], c.shr(4)) else 1
+        push_seg(mut on, len, if v > 0 then c else 0)
+        push_seg(mut off, len, if v == 1 then c else 0)
         lo += len
-    out
+    [on, off]
 
 ## For fast: keeps the delta runs that filt.lz_keeps passes, judged from counts alone,
 ## so fast codes each block once.
@@ -480,6 +483,7 @@ struct Coded
 fn code_block(
     blk List[u8],
     pl List[int],
+    alt List[int],
     engine int,
     trade int,
     fdepth int,
@@ -512,9 +516,9 @@ fn code_block(
         if w.len() < n
             blen = w.len()
             best = Coded(payload: bytes.from_list(w), eng: codec_of(used) + (if f then 48 else 0))
-    # cm codes the block both ways when it holds delta runs.
-    if engine == 1 and not small and has_delta(pl)
-        p2 := no_delta(pl)
+    # cm codes the block both ways when a delta run is undecided (`alt` differs).
+    if engine == 1 and not small and alt != pl
+        p2 := alt
         f2 := has_filter(p2)
         mut used2 := engine
         mut w2 := List[u8]()
@@ -604,21 +608,18 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
             hint := kinds[i]
             crcs[i] = crc.crc32(blk)
             ents[i] = search.entry(data, s, e)
-            # Filters are chosen per segment from content (plan). fast settles each delta
-            # run from counts and opt with a quick trial, and both code the block once; cm
-            # codes it with and without its delta runs.
+            # Filters are chosen per segment from content (plan). fast and cm settle each
+            # delta run from counts and opt with a quick trial; each codes the block once,
+            # except cm on a block with an undecided run.
             pl0 := plan(blk, engine, hint)
-            # cm: runs that repeat much are dropped, and a block with delta beside other
-            # data takes the whole-block trial before cm codes it both ways.
-            pc := if engine == 1 then cm_runs(blk, pl0) else pl0
-            pl := if engine != 1 then trial(
-                blk,
-                pl0,
-                engine,
-            ) else if has_delta(pc) and pc.len() > 2 then whole_trial(blk, pc) else pc
+            # cm: runs are settled from counts (cm_runs); `alt` is the plan with the
+            # undecided runs unfiltered, the same as `pl` when none is undecided.
+            cr := if engine == 1 then cm_runs(blk, pl0) else [pl0, pl0]
+            pl := if engine != 1 then trial(blk, pl0, engine) else cr[0]
+            alt := cr[1]
             # The block is stored as a slice of `data` unless coding shrinks it; no copy of
             # it is held through the engine call.
-            r := code_block(blk, pl, engine, trade, fdepth, odepth, oskip)
+            r := code_block(blk, pl, alt, engine, trade, fdepth, odepth, oskip)
             engs[i] = r.eng
             parts[i] = if r.eng == 0 then data[s..e] else r.payload
         first = last
