@@ -82,6 +82,16 @@ pub fn sample(d List[u8]) List[u8]
         out.extend(d[lo..lo + SLICE])
     out
 
+## `delta` on `d[lo..hi]` written into `out` (a copy of `d`) in place; the first
+## `stride` bytes of the range stay as they are.
+pub fn delta_in(d List[u8], mut out List[u8], lo int, hi int, stride int, enc bool)
+    if enc
+        for i in lo + stride..hi
+            out[i] = (d[i].to_int() - d[i - stride].to_int()).bit_and(255).to_u8()
+    else
+        for i in lo + stride..hi
+            out[i] = (d[i].to_int() + out[i - stride].to_int()).bit_and(255).to_u8()
+
 ## Order-0 entropy of `counts` over `total` bytes, in bits, 16.16 fixed point.
 fn bits(t List[int], counts List[int], total int) int
     mut b := total * lg(t, total)
@@ -104,17 +114,103 @@ pub fn choose(d List[u8], cm bool) int
     n := d.len()
     if n < 4096
         return 0
+    whole := n <= SLICE * SLICES
+    nslices := if whole then 1 else SLICES
+    mut los := List[int]()
+    mut his := List[int]()
+    for s in 0..nslices
+        lo := if whole then 0 else (n - SLICE) * s / (SLICES - 1)
+        los.push(lo)
+        his.push(if whole then n else lo + SLICE)
+    decide(d, los, his, cm)
+
+## `choose` over the one window `d[lo..hi]` (at least 4 KB, else 0).
+pub fn choose_window(d List[u8], lo int, hi int, cm bool) int
+    if hi - lo < 4096
+        return 0
+    decide(d, [lo], [hi], cm)
+
+## True when delta with `stride` does not raise the order-0 entropy of `d[lo..hi]`: a run
+## of sampled data continues through windows that alone would not start one (quiet
+## stretches, silence), so it does not break into pieces.
+pub fn keeps(d List[u8], lo int, hi int, stride int) bool
+    if hi - lo < stride + 1
+        return true
+    mut raw := [0 for _ in 0..256]
+    mut res := [0 for _ in 0..256]
+    for i in lo..hi
+        raw[d[i].to_int()] += 1
+    for i in lo..lo + stride
+        res[d[i].to_int()] += 1
+    for i in lo + stride..hi
+        res[(d[i].to_int() - d[i - stride].to_int()).bit_and(255)] += 1
+    t := frac_table()
+    bits(t, res, hi - lo) <= bits(t, raw, hi - lo)
+
+## True when at least 2/5 of the positions in the sample of `d` (as `choose` samples)
+## repeat an earlier four-byte string in their slice.
+pub fn repetitive(d List[u8]) bool
+    repeats_pm(sample(d), d.len() <= SLICE * SLICES) >= 400
+
+## Per mille of the positions of `s` (a `sample`, one slice when `whole`, else SLICE-byte
+## slices) that repeat an earlier four-byte string in their slice.
+fn repeats_pm(s List[u8], whole bool) int
+    nslices := if whole then 1 else s.len() / SLICE
+    mut heads := [0 for _ in 0..(1).shl(HBITS)]
+    mut total := 0
+    mut repeats := 0
+    for k in 0..nslices
+        lo := if whole then 0 else k * SLICE
+        hi := if whole then s.len() else lo + SLICE
+        for i in lo..hi - 3
+            h := h4(s, i)
+            c := heads[h]
+            if c > 0
+                p := c - 1
+                if p >= lo
+                    and s[p] == s[i]
+                    and s[p + 1] == s[i + 1]
+                    and s[p + 2] == s[i + 2]
+                    and s[p + 3] == s[i + 3]
+                    repeats += 1
+            heads[h] = i + 1
+        total += hi - lo
+    if total > 0 then repeats * 1000 / total else 0
+
+## For the fast engine, which judges a delta run by counts and codes nothing to decide:
+## delta stays on `d` when its sample repeats more four-byte strings after delta than
+## before (more for LZ to match), by at least 2% of positions, or by any amount when delta
+## also takes the order-0 entropy under 85% of the raw. On the bench every run that fast
+## codes over 1% bigger with delta fails this, and every run it codes over 1% smaller
+## passes (font tables, audio, image, lib data).
+pub fn lz_keeps(d List[u8], stride int) bool
+    s := sample(d)
+    f := delta(s, stride, true)
+    whole := d.len() <= SLICE * SLICES
+    a := repeats_pm(s, whole)
+    b := repeats_pm(f, whole)
+    if b <= a
+        return false
+    if b - a >= 20
+        return true
+    mut raw := [0 for _ in 0..256]
+    mut res := [0 for _ in 0..256]
+    for i in 0..s.len()
+        raw[s[i].to_int()] += 1
+        res[f[i].to_int()] += 1
+    t := frac_table()
+    bits(t, res, s.len()) * 100 < bits(t, raw, s.len()) * 85
+
+fn decide(d List[u8], los List[int], his List[int], cm bool) int
     st := strides()
     mut raw := [0 for _ in 0..256]
     mut res := [0 for _ in 0..256 * NSTRIDES]
     mut heads := [0 for _ in 0..(1).shl(HBITS)]
     mut total := 0
     mut repeats := 0
-    whole := n <= SLICE * SLICES
-    nslices := if whole then 1 else SLICES
-    for s in 0..nslices
-        lo := if whole then 0 else (n - SLICE) * s / (SLICES - 1)
-        hi := if whole then n else lo + SLICE
+    for s in 0..los.len()
+        lo := los[s]
+        hi := his[s]
         for i in lo..hi
             raw[d[i].to_int()] += 1
         for k in 0..NSTRIDES
@@ -219,3 +315,21 @@ fn choose2(d List[u8]) int
     assert_eq(sm.len(), SLICE * SLICES)
     assert_eq(sm[0..SLICE], d[0..SLICE])
     assert_eq(sm[SLICE * 7..SLICE * 8], d[1000000 - SLICE..1000000])
+
+@test fn keeps_a_run_through_silence()
+    z := [(0).to_u8() for _ in 0..8192]
+    assert(keeps(z, 0, 8192, 2))
+    r := ramps(8192, 2)
+    assert(keeps(r, 0, 8192, 2))
+    mut text := List[u8]()
+    for i in 0..400
+        text.extend("plain words {i} here ".to_bytes().to_list())
+    assert(not keeps(text, 0, 8000, 2))
+
+@test fn delta_in_matches_delta()
+    d := noise(5000, 3)
+    for enc in [true, false]
+        mut out := [d[k] for k in 0..d.len()]
+        delta_in(d, mut out, 1000, 4000, 3, enc)
+        assert_eq(out[1000..4000], delta(d[1000..4000], 3, enc))
+        assert_eq(out[0..1000], d[0..1000])

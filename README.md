@@ -56,19 +56,32 @@ index: packed with the codec; unpacked, one column after another:
                   (both 0 for a duplicate: its file's)
        per block: varint packed length;  per block: u32 CRC32 of the raw block
        per block: u8 engine: low 4 bits codec (0 stored, 1 cm, 2 lz, 3 fast), next 2 bits filter
-       (0 none, 1 x86-64, 2 ARM64, 3 described); bit 6 reserved for primed blocks (the block
-       continues the previous block's group); bit 7 the block holds a NUL byte (stored blocks too)
-data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it;
-       a block with filter 3 starts with a descriptor byte: low 4 bits the filter (1 x86-64,
-       2 ARM64, 3 delta), high 4 bits the delta stride
+                  (0 none; 3 the payload starts with the per-segment filter list below;
+                  1 x86-64 and 2 ARM64 whole-block filters are read but no longer written),
+                  bit 6 reserved for primed blocks (the block continues the previous block's group),
+                  bit 7 the block holds a NUL byte (stored blocks too)
+data:  the packed blocks, in order; a block's offset is the sum of the packed lengths before it
+filter list (filter 3): one segment covering the block is its code byte alone; otherwise a 0
+       byte, a varint segment count, and per segment a varint length and the code byte (codes:
+       0 none, 3 + 16 * stride delta, 4 x86-64 calls and RIP-relative operands, 5 ARM64 bl and
+       ADRP); the lengths sum to the block's raw length; the coded bytes follow
 ```
 
-Filters run before the codec and are undone after it. The executable filters turn relative call
-targets into absolute ones; the filter is chosen from the block's content (calls whose target
-repeats), so data sections inside programs stay unfiltered and code inside tars is filtered (max
-keeps the file header's filter where there is one). The delta filter stores each byte as its
-difference from the byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or
-8) comes from the order-0 entropy of a sample, and the block keeps it only when it codes smaller.
+Filters run before the codec and are undone after it, per segment: a block is cut into 64 KB
+segments, each gets a filter from an 8 KB window in its middle, and neighbours with the same filter
+merge, so a block holding source then audio filters only the audio. The executable filters turn
+relative call targets (and x86-64 RIP-relative operands of mov, lea and cmp, and ARM64 ADRP pages)
+into absolute positions in the block; a segment gets one when calls in it repeat a target, so data
+sections inside programs stay unfiltered and code inside tars is filtered (max keeps the file
+header's filter where there is one). The delta filter stores each byte as its difference from the
+byte `stride` back, for pixels and audio samples; the stride (1, 2, 3, 4, 6 or 8) comes from the
+order-0 entropy of the window, and a run grows into neighbouring segments it does not hurt. Fast
+keeps a delta run from counts alone, coding nothing extra: its sample must repeat more four-byte
+strings after delta (by 2% of positions, or by any amount when delta also cuts the order-0
+entropy under 85%). The opt engine keeps a delta run when a quick trial on its sample (lz level 1)
+codes at least 2% smaller, and, when it sits beside other data, when the whole block codes 2%
+smaller with it under the fast engine; max drops runs whose sample repeats much and codes the
+block both ways.
 
 CLV7 (from CLV6): whole-file dedup, a smaller head, no trailer on archives of one block or
 none, engine bit 7, and fast blocks of version 4. At `a`, files that share a size with another
