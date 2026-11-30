@@ -254,6 +254,11 @@ It is the default engine (`-m fast`); `-m lz` is the range-coded LZ with a greed
   by the match state and the bit position, joins them; online gradient learning, skipping
   a mixer's update when its error is small.
 - SSE: two stages by order-0 and order-1 context.
+- Long matches: a byte whose match is at least 12 bytes long, and whose match-model slot for
+  its first bit is right more than 4000 times in 4096, codes its bits while they agree with the
+  match from the match model and orders 1-4 and 6 alone: two small mixers (weights by the
+  expected bits so far, and by the previous byte), an SSE curve by match length and the order-1
+  SSE. The other histories are not stepped. About half the work per bit, and smaller on Silesia.
 - Coder: carry-less 32-bit binary arithmetic coder, 12-bit probabilities.
 - Not yet: a shared learned prior across blocks, per-file
   type detection.
