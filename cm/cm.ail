@@ -348,7 +348,11 @@ fn predict(
     m[ST] = m[STR + m[O0 + c0].shr(19)]
     for i in 0..NORD
         s := t[m[BKT + i].wrapping_add(nib)].to_int()
-        p := m[SM + i * NSTATES + s].shr(19)
+        j := SM + i * NSTATES + s
+        # learn_slots updates map slot j and steps the state from NEX + 2s.
+        m[CUR + i] = j
+        m[NXI + i] = NEX + s * 2
+        p := m[j].shr(19)
         m[ST + 1 + i] = m[STR + p]
         # A slot never seen reads m[ZERO] (always 0): a select, not a branch.
         li := if s == 0 then ZERO else LEAN + p
@@ -512,27 +516,25 @@ fn learn_slots(mut m List[int], mut t List[u8], y int, nib int)
     if y == 1
         for i in 0..NORD
             ti := m[BKT + i].wrapping_add(nib)
-            s := t[ti].to_int().bit_and(255)
-            j := SM + i * NSTATES + s
+            j := m[CUR + i]
             es := m[j]
             n := es.bit_and(1023)
             p := es.shr(10)
             p2 := p.wrapping_add((2097152 - p).wrapping_mul(m[DT + n]).shr(16))
             n2 := if n < LIMIT then n.wrapping_add(1) else n
             m[j] = p2.shl(10).wrapping_add(n2)
-            t[ti] = m[NEX + 1 + s * 2].bit_and(255).to_u8()
+            t[ti] = m[m[NXI + i] + 1].bit_and(255).to_u8()
     else
         for i in 0..NORD
             ti := m[BKT + i].wrapping_add(nib)
-            s := t[ti].to_int().bit_and(255)
-            j := SM + i * NSTATES + s
+            j := m[CUR + i]
             es := m[j]
             n := es.bit_and(1023)
             p := es.shr(10)
             p2 := p.wrapping_sub(p.wrapping_mul(m[DT + n]).shr(16))
             n2 := if n < LIMIT then n.wrapping_add(1) else n
             m[j] = p2.shl(10).wrapping_add(n2)
-            t[ti] = m[NEX + s * 2].bit_and(255).to_u8()
+            t[ti] = m[m[NXI + i]].bit_and(255).to_u8()
 
 fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
     buf.push(b.to_u8())
