@@ -23,6 +23,16 @@
 
 NORD := 8
 NIN := 19
+## The light model set (MS2 prototype): LNORD contexts (0..LC5-1, then LC5+LGAP..7), the
+## leans, mixers a and b, the final mixer and the order-1 SSE. LTOL: the light set codes a
+## block when its sample is at most LTOL permille bigger than the full model's.
+LNORD := 6
+LNIN := 15
+LC5 := 5
+LGAP := 2
+LTOL := 5
+SLICE := 16384
+SLICES := 8
 LIMIT := 255
 ## Learning rates: the mixers' error multiplier, the final mixer's, and the SSE
 ## step (a curve point moves 1/SSERATE of the way to the bit). A mixer whose
@@ -224,7 +234,7 @@ fn start_weight(k int) int
     if k % NIN < 1 + NORD or k % NIN >= 1 + 2 * NORD then 16000 else 4000
 
 ## The state for an `n`-byte block; `exe` is the block's executable filter (0 for data).
-fn new_m(n int, exe int) List[int]
+fn new_m(n int, exe int, lite int) List[int]
     states := build_states()
     one_map := map_init(states)
     sq := stretch_table()
@@ -259,7 +269,29 @@ fn new_m(n int, exe int) List[int]
         m[WB + i] = start_weight(i)
     for i in 0..NIN * 1024
         m[WD + i] = start_weight(i)
+    if lite == 1
+        m[ST + 10] = 0
+        m[ST + LNORD + 2] = 256
+        for i in 0..32
+            m[WF + i * 3] = 32768
+            m[WF + i * 3 + 1] = 32768
+            m[WF + i * 3 + 2] = 0
+        for i in 0..LNIN * 256
+            m[WA + i] = lstart_weight(i % LNIN)
+        for i in 0..LNIN * 1024
+            m[WB + i] = lstart_weight(i % LNIN)
     m
+
+## The light set's context `i`: its index among the full set's hashes.
+fn lid(i int) int
+    if i < LC5 then i else i + LGAP
+
+fn lstart_weight(k int) int
+    if k < 1 + LNORD
+        return 16000
+    if k < 3 + LNORD
+        return 4000
+    if lid(k - 3 - LNORD) >= 6 then 16000 else 4000
 
 ## Bucket starts of the context models for a new nibble (bit 0 or 4), and the
 ## first bit's slot within a bucket (the drivers move it on). Each context hashes once per nibble to a bucket of
@@ -538,6 +570,155 @@ fn learn_slots(mut m List[int], mut t List[u8], y int, nib int)
             m[j] = p2.shl(10).wrapping_add(n2)
             t[ti] = m[m[NXI + i]].bit_and(255).to_u8()
 
+fn set_idx_l(mut m List[int], mut t List[u8], c0 int)
+    tbits := m[18]
+    bmask := (1).shl(tbits - 4) - 1
+    hc := c0.wrapping_mul(40503)
+    for i in 0..LNORD
+        hi := if i < LC5 then i else i + LGAP
+        h := m[HV + hi].wrapping_add(hc).wrapping_mul(2654435761)
+        b := h.shr(20).bit_and(bmask).shl(4).wrapping_add(i.shl(tbits))
+        m[BKT + i] = b
+        check := h.shr(44).bit_and(255)
+        if t[b].to_int() != check
+            t[b] = check.to_u8()
+            for k in 1..16
+                t[b + k] = (0).to_u8()
+
+fn predict_l(
+    mut m List[int],
+    t List[u8],
+    a2 List[u32],
+    buf List[u8],
+    c0 int,
+    c4 int,
+    bitpos int,
+    mlen int,
+    nib int,
+) Pred
+    m[ST] = m[STR + m[O0 + c0].shr(19)]
+    for i in 0..LNORD
+        s := t[m[BKT + i].wrapping_add(nib)].to_int()
+        j := SM + i * NSTATES + s
+        m[CUR + i] = j
+        m[NXI + i] = NEX + s * 2
+        p := m[j].shr(19)
+        m[ST + 1 + i] = m[STR + p]
+        li := if s == 0 then ZERO else LEAN + p
+        m[ST + LNORD + 3 + i] = m[li]
+    mut mb := 0
+    mut mctx := -1
+    mut xm := 0
+    bp := bitpos.bit_and(7)
+    if mlen > 0
+        e := buf[m[6]].to_int()
+        if e.wrapping_add(256).shr(8 - bp) == c0
+            ebit := e.shr(7 - bp).bit_and(1)
+            lb := if mlen < 16 then mlen else 16 + (mlen.wrapping_sub(16).shr(3)).min(15)
+            mctx = lb.shl(1).wrapping_add(ebit)
+            xm = m[STR + m[MSM + mctx].shr(19)]
+            mb = if mlen < 16 then 1 else if mlen < 32 then 2 else 3
+    m[ST + LNORD + 1] = xm
+    sela := c0.wrapping_mul(LNIN).wrapping_add(WA)
+    selb := c4.bit_and(255).wrapping_add(mb.shl(8)).wrapping_mul(LNIN).wrapping_add(WB)
+    mut da := 0
+    mut db := 0
+    for k in 0..LNIN
+        x := m[ST + k]
+        da = da.wrapping_add(m[sela + k].wrapping_mul(x))
+        db = db.wrapping_add(m[selb + k].wrapping_mul(x))
+    dota := (da / 65536).max(-2047).min(2047)
+    dotb := (db / 65536).max(-2047).min(2047)
+    wfi := mb.shl(3).wrapping_add(bitpos).wrapping_mul(3).wrapping_add(WF)
+    df := m[wfi].wrapping_mul(dota).wrapping_add(m[wfi + 1].wrapping_mul(dotb))
+    dotf := (df / 65536).max(-2047).min(2047)
+    pmix := m[SQT + 2047 + dotf]
+    sp := m[STR + pmix].wrapping_add(2048)
+    w := sp.bit_and(127)
+    j2 := c0.wrapping_add(c4.bit_and(255).shl(8)).wrapping_mul(33).wrapping_add(sp.shr(7))
+    p2 := a2[j2]
+        .to_int()
+        .wrapping_mul(128 - w)
+        .wrapping_add(a2[j2 + 1].to_int().wrapping_mul(w))
+        .shr(11)
+    pr := (pmix.wrapping_add(p2.shl(1)) / 3).max(1).min(4095)
+    Pred(
+        pr: pr,
+        sela: sela,
+        selb: selb,
+        seld: 0,
+        dota: dota,
+        dotb: dotb,
+        dotd: 0,
+        wfi: wfi,
+        pmix: pmix,
+        j1: 0,
+        j2: j2,
+        w: w,
+        mctx: mctx,
+    )
+
+fn learn_l(mut m List[int], mut t List[u8], mut a2 List[u32], q Pred, y int, c0 int, nib int)
+    y12 := y.shl(12)
+    e1 := y12.wrapping_sub(m[SQT + 2047 + q.dota]).wrapping_mul(MIXLR)
+    e2 := y12.wrapping_sub(m[SQT + 2047 + q.dotb]).wrapping_mul(MIXLR)
+    h1 := if e1 > SKIP then e1 else 0
+    ea := if e1 < -SKIP then e1 else h1
+    h2 := if e2 > SKIP then e2 else 0
+    eb := if e2 < -SKIP then e2 else h2
+    sela := q.sela
+    selb := q.selb
+    if ea != 0 and eb != 0
+        for k in 0..LNIN
+            x := m[ST + k]
+            m[sela + k] = m[sela + k].wrapping_add(x.wrapping_mul(ea).wrapping_add(32768) / 65536)
+            m[selb + k] = m[selb + k].wrapping_add(x.wrapping_mul(eb).wrapping_add(32768) / 65536)
+    elif ea != 0
+        for k in 0..LNIN
+            m[sela + k] = m[sela + k].wrapping_add(m[ST + k].wrapping_mul(ea).wrapping_add(32768) / 65536)
+    elif eb != 0
+        for k in 0..LNIN
+            m[selb + k] = m[selb + k].wrapping_add(m[ST + k].wrapping_mul(eb).wrapping_add(32768) / 65536)
+    ef := y.shl(12).wrapping_sub(q.pmix).wrapping_mul(FINLR)
+    m[q.wfi] = m[q.wfi].wrapping_add(q.dota.wrapping_mul(ef).wrapping_add(32768) / 65536)
+    m[q.wfi + 1] = m[q.wfi + 1].wrapping_add(q.dotb.wrapping_mul(ef).wrapping_add(32768) / 65536)
+    near := if q.w < 64 then 0 else 1
+    g := y.wrapping_mul(65662)
+    k2 := q.j2.wrapping_add(near)
+    v2 := a2[k2].to_int()
+    a2[k2] = v2.wrapping_add(g.wrapping_sub(v2) / SSERATE).bit_and(4294967295).to_u32()
+    e0 := m[O0 + c0]
+    m[O0 + c0] = adapt(e0, y, LIMIT, m[DT + e0.bit_and(1023)])
+    for i in 0..LNORD
+        ti := m[BKT + i].wrapping_add(nib)
+        j := m[CUR + i]
+        es := m[j]
+        m[j] = adapt(es, y, LIMIT, m[DT + es.bit_and(1023)])
+        t[ti] = m[m[NXI + i] + y].bit_and(255).to_u8()
+    if q.mctx >= 0
+        em := m[MSM + q.mctx]
+        m[MSM + q.mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
+
+## The sample a block's model set is chosen on: SLICES slices of SLICE bytes spread
+## evenly over `d` (as pick.sample); `d` is longer than SLICES * SLICE.
+fn sample(d List[u8]) List[u8]
+    n := d.len()
+    mut out := List[u8]()
+    for s in 0..SLICES
+        lo := (n - SLICE) * s / (SLICES - 1)
+        out.extend(d[lo..lo + SLICE])
+    out
+
+## Compresses `d` with the model set the sample trial picks (blocks up to four samples
+## long always use the full set).
+pub fn compress(d List[u8], exe int) List[u8]
+    if d.len() <= 4 * SLICE * SLICES
+        return compress_f(d, exe)
+    s := sample(d)
+    fs := compress_f(s, exe).len()
+    ls := compress_l(s, exe).len()
+    if ls * 1000 <= fs * (1000 + LTOL) then compress_l(d, exe) else compress_f(d, exe)
+
 fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
     buf.push(b.to_u8())
     c8 := m[2].shl(8).bit_and(4294967295).bit_or(m[1].shr(24))
@@ -598,8 +779,8 @@ fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
 ## the nibble so far `nib` (with a leading 1) and the coder's state in locals;
 ## each byte reads the order-1 context `c4` and the match length that end_byte
 ## leaves in `m`.
-pub fn compress(d List[u8], exe int) List[u8]
-    mut m := new_m(d.len(), exe)
+fn compress_f(d List[u8], exe int) List[u8]
+    mut m := new_m(d.len(), exe, 0)
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
     mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
     mut a1 := apm_init(256)
@@ -609,6 +790,13 @@ pub fn compress(d List[u8], exe int) List[u8]
     mut out := List[u8]()
     mut x1 := 0
     mut x2 := 4294967295
+    # The model set, as the block's first bit (1, the light set, at probability 1/4096).
+    xs := x1.wrapping_add(x2.wrapping_sub(x1).shr(12))
+    x1 = xs.wrapping_add(1)
+    while x1.bit_xor(x2).bit_and(4278190080) == 0
+        out.push(x2.shr(24).to_u8())
+        x1 = x1.shl(8).bit_and(4294967295)
+        x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
     for byte in d
         b := byte.to_int()
         c4 := m[1]
@@ -647,8 +835,64 @@ pub fn compress(d List[u8], exe int) List[u8]
     out
 
 ## Decodes `n` bytes. A damaged block gives wrong bytes, which the caller's CRC catches.
-pub fn decompress(src List[u8], n int, exe int) List[u8]
-    mut m := new_m(n, exe)
+fn compress_l(d List[u8], exe int) List[u8]
+    mut m := new_m(d.len(), exe, 1)
+    mut t := [(0).to_u8() for _ in 0..LNORD * (1).shl(m[18])]
+    mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
+    a1 := apm_init(1)
+    mut a2 := apm_init(65536)
+    mut buf := List[u8]()
+    set_idx_l(mut m, mut t, 1)
+    mut out := List[u8]()
+    mut x1 := 0
+    mut x2 := 4294967295
+    # The model set, as the block's first bit (1, the light set, at probability 1/4096).
+    xs := x1.wrapping_add(x2.wrapping_sub(x1).shr(12))
+    x2 = xs
+    while x1.bit_xor(x2).bit_and(4278190080) == 0
+        out.push(x2.shr(24).to_u8())
+        x1 = x1.shl(8).bit_and(4294967295)
+        x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+    for byte in d
+        b := byte.to_int()
+        c4 := m[1]
+        mlen := m[7]
+        mut c0 := 1
+        mut nib := 1
+        mut bitpos := 0
+        while bitpos < 8
+            q := predict_l(mut m, t, a2, buf, c0, c4, bitpos, mlen, nib)
+            y := b.shr(7 - bitpos).bit_and(1)
+            # The coder's x1 <= x2 are below 2^32, so the step is below 2^32.
+            xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(q.pr))
+            if y == 1
+                x2 = xmid
+            else
+                x1 = xmid.wrapping_add(1)
+            learn_l(mut m, mut t, mut a2, q, y, c0, nib)
+            while x1.bit_xor(x2).bit_and(4278190080) == 0
+                out.push(x2.shr(24).to_u8())
+                x1 = x1.shl(8).bit_and(4294967295)
+                x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+            # The next bit's slot in each bucket: the nibble so far, with a
+            # leading 1. A new nibble hashes new buckets first (set_idx).
+            c0 = c0.shl(1).wrapping_add(y)
+            nib = nib.shl(1).wrapping_add(y)
+            bitpos += 1
+            if bitpos == 4
+                nib = 1
+                set_idx_l(mut m, mut t, c0)
+        end_byte(mut m, mut buf, mut mtab, b)
+        set_idx_l(mut m, mut t, 1)
+    out.push(x1.shr(24).to_u8())
+    out.push(x1.shr(16).bit_and(255).to_u8())
+    out.push(x1.shr(8).bit_and(255).to_u8())
+    out.push(x1.bit_and(255).to_u8())
+    out
+
+## Decodes `n` bytes. A damaged block gives wrong bytes, which the caller's CRC catches.
+fn decompress_f(src List[u8], n int, exe int) List[u8]
+    mut m := new_m(n, exe, 0)
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
     mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
     mut a1 := apm_init(256)
@@ -662,6 +906,14 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
         pos += 1
     mut x1 := 0
     mut x2 := 4294967295
+    xs := x1.wrapping_add(x2.wrapping_sub(x1).shr(12))
+    x1 = xs.wrapping_add(1)
+    while x1.bit_xor(x2).bit_and(4278190080) == 0
+        x1 = x1.shl(8).bit_and(4294967295)
+        x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+        nb := if pos < src.len() then src[pos].to_int() else 0
+        x = x.shl(8).bit_and(4294967295).bit_or(nb)
+        pos += 1
     for _byte in 0..n
         c4 := m[1]
         mlen := m[7]
@@ -692,6 +944,67 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
         end_byte(mut m, mut buf, mut mtab, c0.wrapping_sub(256))
         set_idx(mut m, mut t, 1)
     buf
+
+fn decompress_l(src List[u8], n int, exe int) List[u8]
+    mut m := new_m(n, exe, 1)
+    mut t := [(0).to_u8() for _ in 0..LNORD * (1).shl(m[18])]
+    mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
+    a1 := apm_init(1)
+    mut a2 := apm_init(65536)
+    mut buf := List[u8]()
+    set_idx_l(mut m, mut t, 1)
+    mut pos := 0
+    mut x := 0
+    for _ in 0..4
+        x = x.shl(8).bit_or(if pos < src.len() then src[pos].to_int() else 0)
+        pos += 1
+    mut x1 := 0
+    mut x2 := 4294967295
+    xs := x1.wrapping_add(x2.wrapping_sub(x1).shr(12))
+    x2 = xs
+    while x1.bit_xor(x2).bit_and(4278190080) == 0
+        x1 = x1.shl(8).bit_and(4294967295)
+        x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+        nb := if pos < src.len() then src[pos].to_int() else 0
+        x = x.shl(8).bit_and(4294967295).bit_or(nb)
+        pos += 1
+    for _byte in 0..n
+        c4 := m[1]
+        mlen := m[7]
+        mut c0 := 1
+        mut nib := 1
+        mut bitpos := 0
+        while bitpos < 8
+            q := predict_l(mut m, t, a2, buf, c0, c4, bitpos, mlen, nib)
+            xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(q.pr))
+            y := if x <= xmid then 1 else 0
+            if y == 1
+                x2 = xmid
+            else
+                x1 = xmid.wrapping_add(1)
+            learn_l(mut m, mut t, mut a2, q, y, c0, nib)
+            while x1.bit_xor(x2).bit_and(4278190080) == 0
+                x1 = x1.shl(8).bit_and(4294967295)
+                x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
+                nb := if pos < src.len() then src[pos].to_int() else 0
+                x = x.shl(8).bit_and(4294967295).bit_or(nb)
+                pos += 1
+            c0 = c0.shl(1).wrapping_add(y)
+            nib = nib.shl(1).wrapping_add(y)
+            bitpos += 1
+            if bitpos == 4
+                nib = 1
+                set_idx_l(mut m, mut t, c0)
+        end_byte(mut m, mut buf, mut mtab, c0.wrapping_sub(256))
+        set_idx_l(mut m, mut t, 1)
+    buf
+
+## Decodes `n` bytes, with the model set the block's first bit names.
+pub fn decompress(src List[u8], n int, exe int) List[u8]
+    mut x := 0
+    for i in 0..4
+        x = x.shl(8).bit_or(if i < src.len() then src[i].to_int() else 0)
+    if x <= 1048575 then decompress_l(src, n, exe) else decompress_f(src, n, exe)
 
 @test fn state_machine_is_closed_and_numbered()
     st := build_states()
