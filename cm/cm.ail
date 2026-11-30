@@ -24,14 +24,24 @@
 NORD := 8
 NIN := 19
 LIMIT := 255
-## Learning rates: the mixers' error multiplier, the final mixer's, and the SSE
-## step (a curve point moves 1/SSERATE of the way to the bit). A mixer whose
-## scaled error is within +-SKIP leaves its weights as they are, which saves
-## most weight updates and measured no bigger.
+## Learning rates: the final mixer's error multiplier and the SSE step (a curve
+## point moves 1/SSERATE of the way to the bit). The three mixers' rate starts
+## at MIXLR + RBOOST and falls toward MIXLR as the block goes on (the boost
+## halves after RDECAY bytes), and mixer d's is DSLOW lower; see mix_err. A
+## mixer whose error (bit - p, 12 bits) is within +-SKIP leaves its weights as
+## they are, which saves most weight updates and measured no bigger.
 MIXLR := 32
+RBOOST := 32
+DSLOW := 4
+RDECAY := 131072
 FINLR := 4
 SSERATE := 64
-SKIP := 2048
+SKIP := 64
+## The three mixers' weights are signed 16-bit numbers, 1.0 = 2^WSHIFT, in rows
+## of NW lanes (the NIN inputs, then zeros), so that a vector unit's 16-bit
+## lanes compute exactly what predict and train do: see predict and step.
+WSHIFT := 13
+NW := 32
 INIT := 1073741824
 NSTATES := 175
 ## The history tables stop growing at 2^TCAP slots per order (a slot is one byte).
@@ -189,17 +199,16 @@ fn apm_init(nctx int) List[u32]
 ## along straight-line code, which it can't do for a field. The offsets:
 ##
 ##     1 c4   2 c8   3 word0   4 word1   6 mptr   7 mlen
-##     18 tbits   19 mbits   20 exe   (21 ZERO is always 0; 0, 5, 8..17, 22, 23 unused)
+##     8 mixer rate   18 tbits   19 mbits   20 exe   (21 ZERO is always 0; 0, 5, 9..17, 22, 23 unused)
 ##     NXI 24 (8 rows of NEX for the states read)
 ##     BKT 32 (8 bucket starts)   HV 40 (8 context hashes)   CUR 48 (8 map slots in SM)
 ##     ST 56 (19 mixer inputs)   MSM 96 (64)
 ##     O0 160 (256)   NEX 416 (350)   SM 768 (8 x 175 maps)   DT 2176 (1024)
-##     STR 3200 (4096 stretch)   WA 7296 (19 x 256)   WB 12160 (19 x 1024)
-##     WD 31616 (19 x 1024)   WF 51072 (32 x 3 final weights)
+##     STR 3200 (4096 stretch)   WF 51072 (32 x 3 final weights)   (7296..51071 unused)
 ##     SQT 51168 (squash of -2047..2047)   LEAN 55263 (4096: (p - 2048) / 4)
 ##
-## Beside it: `t` the history slots, `a1`/`a2` the SSE curves, `mtab` the match
-## table and `buf` the bytes so far.
+## Beside it: `wt` the three mixers' weights (WA, WB, WD below), `t` the history
+## slots, `a1`/`a2` the SSE curves, `mtab` the match table and `buf` the bytes so far.
 BKT := 32
 HV := 40
 CUR := 48
@@ -211,17 +220,28 @@ NEX := 416
 SM := 768
 DT := 2176
 STR := 3200
-WA := 7296
-WB := 12160
-WD := 31616
 WF := 51072
 SQT := 51168
 LEAN := 55263
 ZERO := 21
 MSIZE := 59359
 
-fn start_weight(k int) int
-    if k % NIN < 1 + NORD or k % NIN >= 1 + 2 * NORD then 16000 else 4000
+## Rows of NW weights in `wt`: mixer a's 256 (by c0), b's 1024, d's 1024.
+WA := 0
+WB := 8192
+WD := 40960
+WSIZE := 73728
+
+## A starting weight, stored as weight + 32768 in a u16 (see predict): about
+## 1/4 for the order-0 model and the logits, 1/16 for the rest, 0 in the
+## padding lanes.
+fn start_weight(k int) u16
+    i := k % NW
+    v := if i >= NIN then 0 elif i < 1 + NORD or i >= 1 + 2 * NORD then 2000 else 500
+    (v + 32768).to_u16()
+
+fn new_w() List[u16]
+    [start_weight(k) for k in 0..WSIZE]
 
 ## The state for an `n`-byte block; `exe` is the block's executable filter (0 for data).
 fn new_m(n int, exe int) List[int]
@@ -253,12 +273,7 @@ fn new_m(n int, exe int) List[int]
         m[SQT + i] = squash(i - 2047)
     for i in 0..4096
         m[LEAN + i] = (i - 2048) / 4
-    for i in 0..NIN * 256
-        m[WA + i] = start_weight(i)
-    for i in 0..NIN * 1024
-        m[WB + i] = start_weight(i)
-    for i in 0..NIN * 1024
-        m[WD + i] = start_weight(i)
+    m[8] = mix_rate(0)
     m
 
 ## Bucket starts of the context models for a new nibble (bit 0 or 4), and the
@@ -336,6 +351,7 @@ struct Pred
 ## model, 10 a bias, 11..18 the histories' linear leans (0 for a context never seen).
 fn predict(
     mut m List[int],
+    wt List[u16],
     t List[u8],
     a1 List[u32],
     a2 List[u32],
@@ -374,22 +390,32 @@ fn predict(
             xm = m[STR + m[MSM + mctx].shr(19)]
             mb = if mlen < 16 then 1 else if mlen < 32 then 2 else 3
     m[ST + 9] = xm
-    sela := c0.wrapping_mul(NIN).wrapping_add(WA)
-    selb := c4.bit_and(255).wrapping_add(mb.shl(8)).wrapping_mul(NIN).wrapping_add(WB)
+    # The three mixers. A weight is a signed 16-bit number (1.0 = 2^WSHIFT),
+    # stored + 32768 in a u16; an input is within +-2047. The dot is the sum of
+    # the products, as a vector unit's 16-bit pair multiply-add makes it: every
+    # pair sum and the total fit in an i32 (19 x 32768 x 2047 < 2^31), so it is
+    # the same in any order of i32 adds. The padding lanes have input 0. The dot
+    # is shifted right (arithmetic) by WSHIFT and clamped to +-2047.
+    sela := c0.wrapping_mul(NW).wrapping_add(WA)
+    selb := c4.bit_and(255).wrapping_add(mb.shl(8)).wrapping_mul(NW).wrapping_add(WB)
     dsel := if m[20]
         == 0 then m[3].bit_and(1023) else buf.len().bit_and(3).shl(8).wrapping_add(c4.shr(24))
-    seld := dsel.wrapping_mul(NIN).wrapping_add(WD)
+    seld := dsel.wrapping_mul(NW).wrapping_add(WD)
+    # In scalar code the stored + 32768 comes off once: sum((w + 32768) x)
+    # - 32768 sum(x).
     mut da := 0
     mut db := 0
     mut dd := 0
+    mut sx := 0
     for k in 0..NIN
         x := m[ST + k]
-        da = da.wrapping_add(m[sela + k].wrapping_mul(x))
-        db = db.wrapping_add(m[selb + k].wrapping_mul(x))
-        dd = dd.wrapping_add(m[seld + k].wrapping_mul(x))
-    dota := (da / 65536).max(-2047).min(2047)
-    dotb := (db / 65536).max(-2047).min(2047)
-    dotd := (dd / 65536).max(-2047).min(2047)
+        sx = sx.wrapping_add(x)
+        da = da.wrapping_add(wt[sela + k].to_int().wrapping_mul(x))
+        db = db.wrapping_add(wt[selb + k].to_int().wrapping_mul(x))
+        dd = dd.wrapping_add(wt[seld + k].to_int().wrapping_mul(x))
+    dota := da.wrapping_sub(sx.shl(15)).shr(WSHIFT).max(-2047).min(2047)
+    dotb := db.wrapping_sub(sx.shl(15)).shr(WSHIFT).max(-2047).min(2047)
+    dotd := dd.wrapping_sub(sx.shl(15)).shr(WSHIFT).max(-2047).min(2047)
     wfi := mb.shl(3).wrapping_add(bitpos).wrapping_mul(3).wrapping_add(WF)
     # The final weights move under 2^9 a bit (FINLR * 4095 * 2047 / 65536), so
     # they stay below 2^42 and the dot product below 2^55.
@@ -438,6 +464,7 @@ fn predict(
 ## Learns bit `y` after `predict` gave `q`, and moves the context on to the next bit.
 fn learn(
     mut m List[int],
+    mut wt List[u16],
     mut t List[u8],
     mut a1 List[u32],
     mut a2 List[u32],
@@ -446,14 +473,7 @@ fn learn(
     c0 int,
     nib int,
 )
-    # Learning.
-    # A step is (input * error + 32768) / 65536 with inputs within +-2047 and
-    # errors within +-2^17, so a weight moves under 2^12 a bit and stays below
-    # 2^45 in a block of at most 1 GB (2^33 bits); the dot products stay below
-    # 2^61, so the wrapping operations here and in the prediction never wrap.
-    # An error within +-SKIP counts as 0, which moves no weight (32768 / 65536
-    # is 0); when all three are, the update loop is skipped.
-    mix_learn(mut m, q.sela, q.selb, q.seld, y, q.dota, q.dotb, q.dotd)
+    mix_learn(mut wt, m, q.sela, q.selb, q.seld, y, q.dota, q.dotb, q.dotd)
     # The bounds of the prediction above hold here too (|error| < 2^14).
     ef := y.shl(12).wrapping_sub(q.pmix).wrapping_mul(FINLR)
     m[q.wfi] = m[q.wfi].wrapping_add(q.dota.wrapping_mul(ef).wrapping_add(32768) / 65536)
@@ -474,39 +494,70 @@ fn learn(
         em := m[MSM + q.mctx]
         m[MSM + q.mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
 
-## The three mixers' weight update (see learn's comment). A call, not
-## inlined: on its own the loop keeps its values in registers.
-fn mix_learn(mut m List[int], sela int, selb int, seld int, y int, dota int, dotb int, dotd int)
+## The mixers' rate for the byte at `n`: MIXLR + RBOOST at the start of a block,
+## falling toward MIXLR. predict and learn read it from m[8], set once a byte.
+fn mix_rate(n int) int
+    MIXLR + RBOOST * RDECAY / (RDECAY + n)
+
+## A mixer's error: `e` (bit - p, within +-4095) times the rate / 16, so within
+## +-16380 (an i16), or 0 when `e` is within +-SKIP.
+fn mix_err(e int, rate int) int
+    if e <= SKIP and e >= -SKIP then 0 else (e * rate).shr(4)
+
+## A weight's step for `v` = input x error (input within +-2047, error an i16 from
+## mix_err). With h = v >> 12, the step is (h + 4 - (h >> 63)) >> 3: in 16-bit
+## lanes h is the high half of (16 x input) x error (16 x 2047 fits), then a
+## shift right by 15 (-1 when h < 0), a subtract, an add of 4 and a shift right
+## by 3, all arithmetic. The extra 1 for a negative h rounds a falling weight
+## up a little, which measured smaller on data that barely compresses.
+fn step(v int) int
+    h := v.shr(12)
+    h.wrapping_add(4).wrapping_sub(h.shr(63)).shr(3)
+
+## A stored weight + step, saturated to the u16 range (the weight's i16 range).
+fn sat(v int) u16
+    (if v.bit_and(-65536) == 0 then v else v.max(0).min(65535)).to_u16()
+
+## The three mixers' weight update. Each weight moves by step(input x error)
+## and saturates to 16 bits (a vector unit's saturating add); a row whose
+## error is 0 moves no weight, so it is left out. A call, not inlined: on its
+## own the loop keeps its values in registers.
+fn mix_learn(
+    mut wt List[u16],
+    m List[int],
+    sela int,
+    selb int,
+    seld int,
+    y int,
+    dota int,
+    dotb int,
+    dotd int,
+)
     y12 := y.shl(12)
-    e1 := y12.wrapping_sub(m[SQT + 2047 + dota]).wrapping_mul(MIXLR)
-    e2 := y12.wrapping_sub(m[SQT + 2047 + dotb]).wrapping_mul(MIXLR)
-    e3 := y12.wrapping_sub(m[SQT + 2047 + dotd]).wrapping_mul(MIXLR)
-    # Selects, not branches: the error is kept beyond +-SKIP.
-    h1 := if e1 > SKIP then e1 else 0
-    ea := if e1 < -SKIP then e1 else h1
-    h2 := if e2 > SKIP then e2 else 0
-    eb := if e2 < -SKIP then e2 else h2
-    h3 := if e3 > SKIP then e3 else 0
-    ed := if e3 < -SKIP then e3 else h3
-    # Most bits move all three rows or none; a row whose error is 0 is left out.
+    rate := m[8]
+    ea := mix_err(y12 - m[SQT + 2047 + dota], rate)
+    eb := mix_err(y12 - m[SQT + 2047 + dotb], rate)
+    ed := mix_err(y12 - m[SQT + 2047 + dotd], rate - DSLOW)
+    # Most bits move all three rows or none: one loop costs less than three.
     if ea != 0 and eb != 0 and ed != 0
         for k in 0..NIN
             x := m[ST + k]
-            m[sela + k] = m[sela + k].wrapping_add(x.wrapping_mul(ea).wrapping_add(32768) / 65536)
-            m[selb + k] = m[selb + k].wrapping_add(x.wrapping_mul(eb).wrapping_add(32768) / 65536)
-            m[seld + k] = m[seld + k].wrapping_add(x.wrapping_mul(ed).wrapping_add(32768) / 65536)
+            wt[sela + k] = sat(wt[sela + k].to_int().wrapping_add(step(x.wrapping_mul(ea))))
+            wt[selb + k] = sat(wt[selb + k].to_int().wrapping_add(step(x.wrapping_mul(eb))))
+            wt[seld + k] = sat(wt[seld + k].to_int().wrapping_add(step(x.wrapping_mul(ed))))
     else
         if ea != 0
-            mix_row(mut m, sela, ea)
+            mix_row(mut wt, m, sela, ea)
         if eb != 0
-            mix_row(mut m, selb, eb)
+            mix_row(mut wt, m, selb, eb)
         if ed != 0
-            mix_row(mut m, seld, ed)
+            mix_row(mut wt, m, seld, ed)
 
-## One mixer row's update with error `e` (see mix_learn).
-fn mix_row(mut m List[int], sel int, e int)
+## One mixer row's update with error `e` (see mix_learn). The step is within
+## +-1023, so the stored sum (weight + 32768 + step) can't overflow.
+fn mix_row(mut wt List[u16], m List[int], sel int, e int)
     for k in 0..NIN
-        m[sel + k] = m[sel + k].wrapping_add(m[ST + k].wrapping_mul(e).wrapping_add(32768) / 65536)
+        wt[sel + k] = sat(wt[sel + k].to_int().wrapping_add(step(m[ST + k].wrapping_mul(e))))
 
 ## Each history's slot learns the bit: its map entry adapts and its state steps.
 ## predict's read loop left each slot's map entry (CUR) and state row (NXI). A call, not
@@ -544,6 +595,7 @@ fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
     c4 := m[1].shl(8).bit_and(4294967295).bit_or(b)
     m[1] = c4
     m[2] = c8
+    m[8] = mix_rate(buf.len())
     mut word0 := m[3]
     mut word1 := m[4]
     lower := if b >= 65 and b <= 90 then b + 32 else b
@@ -600,6 +652,7 @@ fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
 ## leaves in `m`.
 pub fn compress(d List[u8], exe int) List[u8]
     mut m := new_m(d.len(), exe)
+    mut wt := new_w()
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
     mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
     mut a1 := apm_init(256)
@@ -617,7 +670,7 @@ pub fn compress(d List[u8], exe int) List[u8]
         mut nib := 1
         mut bitpos := 0
         while bitpos < 8
-            q := predict(mut m, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
+            q := predict(mut m, wt, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
             y := b.shr(7 - bitpos).bit_and(1)
             # The coder's x1 <= x2 are below 2^32, so the step is below 2^32.
             xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(q.pr))
@@ -625,7 +678,7 @@ pub fn compress(d List[u8], exe int) List[u8]
                 x2 = xmid
             else
                 x1 = xmid.wrapping_add(1)
-            learn(mut m, mut t, mut a1, mut a2, q, y, c0, nib)
+            learn(mut m, mut wt, mut t, mut a1, mut a2, q, y, c0, nib)
             while x1.bit_xor(x2).bit_and(4278190080) == 0
                 out.push(x2.shr(24).to_u8())
                 x1 = x1.shl(8).bit_and(4294967295)
@@ -649,6 +702,7 @@ pub fn compress(d List[u8], exe int) List[u8]
 ## Decodes `n` bytes. A damaged block gives wrong bytes, which the caller's CRC catches.
 pub fn decompress(src List[u8], n int, exe int) List[u8]
     mut m := new_m(n, exe)
+    mut wt := new_w()
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
     mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
     mut a1 := apm_init(256)
@@ -669,14 +723,14 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
         mut nib := 1
         mut bitpos := 0
         while bitpos < 8
-            q := predict(mut m, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
+            q := predict(mut m, wt, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
             xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(q.pr))
             y := if x <= xmid then 1 else 0
             if y == 1
                 x2 = xmid
             else
                 x1 = xmid.wrapping_add(1)
-            learn(mut m, mut t, mut a1, mut a2, q, y, c0, nib)
+            learn(mut m, mut wt, mut t, mut a1, mut a2, q, y, c0, nib)
             while x1.bit_xor(x2).bit_and(4278190080) == 0
                 x1 = x1.shl(8).bit_and(4294967295)
                 x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
