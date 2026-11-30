@@ -514,6 +514,7 @@ fn code_block(
     blk List[u8],
     pl List[int],
     alt List[int],
+    oplan List[int],
     engine int,
     trade int,
     fdepth int,
@@ -559,11 +560,72 @@ fn code_block(
         else
             w2 = pick.code(blk, 0, trade, mut used2)
         if w2.len() < blen
-            return Coded(
+            blen = w2.len()
+            best = Coded(
                 payload: bytes.from_list(w2),
                 eng: codec_of(used2) + (if f2 then 48 else 0),
             )
+    # max's opt floor: a block over FLOOR_MIN is also coded the way opt mode codes it
+    # (`oplan`, opt's plan after `trial`) when a sample says opt may win (floor_may_win),
+    # and the smaller is kept. cm can lose to LZ by far: a synthetic WAV (cm 898,383 bytes,
+    # opt 632,347), a lib block (440,768 against 345,180), Silesia sao (1% bigger).
+    # A block left stored is not tried (cm found nothing, or the probe skipped it).
+    if engine == 1 and oplan.len() > 0 and blen < n
+        w3 := floor_code(blk, pl, oplan, odepth, oskip, mut scr)
+        if w3.len() > 0 and w3.len() < blen
+            return Coded(
+                payload: bytes.from_list(w3),
+                eng: codec_of(3) + (if has_filter(oplan) then 48 else 0),
+            )
     best
+
+## Blocks from this size up get max's opt floor (code_block); under it a block's sample
+## would be most of the block (pick.code codes such blocks with cm alone).
+FLOOR_MIN := 524288
+
+## Per mille: opt must code the sample under this share of cm's sample for the block to
+## be coded the opt way too. Calibrated on c16 and Silesia (4 MB blocks, 8 slices): blocks
+## where opt wins sample at 823 (synthetic WAV), 987 (lib) and 1002 to 1003 (sao); blocks
+## where cm wins sample at 992 or more, nearly all over 1010 (three mozilla blocks under
+## it pay an opt pass and keep cm). Four slices were too noisy (sao 960, mozilla 948).
+FLOOR_PM := 1010
+
+## max's opt floor: the plan opt mode would code a block with (its own plan, then
+## `trial`), for a max block of FLOOR_MIN bytes or more; empty otherwise.
+fn opt_floor_plan(blk List[u8], hint int, engine int) List[int]
+    if engine != 1 or blk.len() < FLOOR_MIN
+        return []
+    p3 := plan(blk, 3, hint)
+    trial(blk, p3, 3)
+
+## The block coded the opt way by `oplan` (with its plan in front when it filters), or
+## empty when the sample says cm wins: opt's size on the sample (pick.sample) of the
+## block through `oplan` must be under FLOOR_PM per mille of cm's on the sample of the
+## block through cm's plan `pl`. The two samples cost about 3% of cm's time on a 4 MB
+## block. No copy of `blk` is made when a plan has no filter.
+fn floor_code(
+    blk List[u8],
+    pl List[int],
+    oplan List[int],
+    odepth int,
+    oskip int,
+    mut scr lz.OptScratch,
+) List[u8]
+    mut cs := 0
+    if has_filter(pl)
+        cs = cm.compress(pick.sample(apply(blk, pl, true)), cm_kind(pl)).len()
+    else
+        cs = cm.compress(pick.sample(blk), 0).len()
+    if not has_filter(oplan)
+        ls := lz.compress_tuned_in(pick.sample(blk), odepth, oskip, mut scr).len()
+        if ls * 1000 >= cs * FLOOR_PM
+            return []
+        return lz.compress_tuned_in(blk, odepth, oskip, mut scr)
+    ld := apply(blk, oplan, true)
+    ls := lz.compress_tuned_in(pick.sample(ld), odepth, oskip, mut scr).len()
+    if ls * 1000 >= cs * FLOOR_PM
+        return []
+    with_plan(oplan, lz.compress_tuned_in(ld, odepth, oskip, mut scr))
 
 ## Percent cm must save over fast and opt on a short block in fast and opt modes.
 CM_EDGE := 3
@@ -658,16 +720,18 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
             ents[i] = search.entry(data, s, e)
             # Filters are chosen per segment from content (plan). fast and cm settle each
             # delta run from counts and opt with a quick trial; each codes the block once,
-            # except cm on a block with an undecided run.
+            # except cm on a block with an undecided run or that its opt floor tries.
             pl0 := plan(blk, engine, hint)
             # cm: runs are settled from counts (cm_runs); `alt` is the plan with the
             # undecided runs unfiltered, the same as `pl` when none is undecided.
             cr := if engine == 1 then cm_runs(blk, pl0) else [pl0, pl0]
             pl := if engine != 1 then trial(blk, pl0, engine) else cr[0]
             alt := cr[1]
+            # max: a block may also be coded the way opt would (code_block).
+            oplan := opt_floor_plan(blk, hint, engine)
             # The block is stored as a slice of `data` unless coding shrinks it; no copy of
             # it is held through the engine call.
-            r := code_block(blk, pl, alt, engine, trade, fdepth, odepth, oskip, mut scr)
+            r := code_block(blk, pl, alt, oplan, engine, trade, fdepth, odepth, oskip, mut scr)
             engs[i] = r.eng
             parts[i] = if r.eng == 0 then data[s..e] else r.payload
             i = next.add(1)
