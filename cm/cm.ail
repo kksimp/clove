@@ -188,8 +188,8 @@ fn apm_init(nctx int) List[u32]
 ## list's header in registers across a loop (native.bce.11) and forwards it
 ## along straight-line code, which it can't do for a field. The offsets:
 ##
-##     0 c0   1 c4   2 c8   3 word0   4 word1   5 bitpos   6 mptr   7 mlen
-##     17 nib   18 tbits   19 mbits   20 exe   (8..16 and 21..23 unused)
+##     1 c4   2 c8   3 word0   4 word1   6 mptr   7 mlen
+##     18 tbits   19 mbits   20 exe   (0, 5, 8..17 and 21..23 unused)
 ##     NXI 24 (8 rows of NEX for the states read)
 ##     BKT 32 (8 bucket starts)   HV 40 (8 context hashes)   CUR 48 (8 map slots in SM)
 ##     ST 56 (19 mixer inputs)   MSM 96 (64)
@@ -265,8 +265,7 @@ fn new_m(n int, exe int) List[int]
 ## far pick slots 1..15, so a byte costs two cache misses per context instead
 ## of eight. Slot 0 holds a check byte from other bits of the hash: a bucket
 ## that belongs to a different context is cleared before use.
-fn set_idx(mut m List[int], mut t List[u8])
-    c0 := m[0]
+fn set_idx(mut m List[int], mut t List[u8], c0 int)
     tbits := m[18]
     bmask := (1).shl(tbits - 4) - 1
     # HV < 2^28 + 8 (fold) and c0 < 256, so the hash input is below 2^29 and the
@@ -294,7 +293,6 @@ fn set_idx(mut m List[int], mut t List[u8])
             t[b + 12] = (0).to_u8()
             t[b + 13] = (0).to_u8()
             t[b + 14] = (0).to_u8()
-    m[17] = 1
 
 ## A slot of a map: a 21-bit probability over a 10-bit hit count. `rate` is the
 ## step for that count (`DT`): fast at first, then settling at 1/limit.
@@ -334,12 +332,18 @@ struct Pred
 ##
 ## Mixer inputs: 0 the order-0 model, 1..8 the histories' logits, 9 the match
 ## model, 10 a bias, 11..18 the histories' linear leans (0 for a context never seen).
-fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]) Pred
-    c0 := m[0]
-    c4 := m[1]
-    bitpos := m[5]
-    mlen := m[7]
-    nib := m[17]
+fn predict(
+    mut m List[int],
+    t List[u8],
+    a1 List[u32],
+    a2 List[u32],
+    buf List[u8],
+    c0 int,
+    c4 int,
+    bitpos int,
+    mlen int,
+    nib int,
+) Pred
     m[ST] = m[STR + m[O0 + c0].shr(19)]
     for i in 0..NORD
         # The mask makes a full-width int to store: AIL before 53fa67de stored
@@ -429,14 +433,11 @@ fn learn(
     mut t List[u8],
     mut a1 List[u32],
     mut a2 List[u32],
-    mut buf List[u8],
-    mut mtab List[u32],
     q Pred,
     y int,
+    c0 int,
+    nib int,
 )
-    c0 := m[0]
-    bitpos := m[5]
-    nib := m[17]
     # Learning.
     # A step is (input * error + 32768) / 65536 with inputs within +-2047 and
     # errors within +-2^17, so a weight moves under 2^12 a bit and stays below
@@ -464,22 +465,6 @@ fn learn(
     if q.mctx >= 0
         em := m[MSM + q.mctx]
         m[MSM + q.mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
-    # The next bit's slot in each bucket: the nibble so far, with a leading 1. A
-    # new nibble (bit 0 or 4) hashes new buckets first (set_idx).
-    c1 := c0.shl(1).wrapping_add(y)
-    if bitpos == 7
-        end_byte(mut m, mut buf, mut mtab, c1.wrapping_sub(256))
-        m[0] = 1
-        m[5] = 0
-        set_idx(mut m, mut t)
-    elif bitpos == 3
-        m[0] = c1
-        m[5] = 4
-        set_idx(mut m, mut t)
-    else
-        m[0] = c1
-        m[5] = bitpos.wrapping_add(1)
-        m[17] = nib.shl(1).wrapping_add(y)
 
 ## The three mixers' weight update (see code_bit's learning comment). A call, not
 ## inlined: on its own the loop keeps its values in registers.
@@ -601,6 +586,11 @@ fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
     m[7] = mlen
 
 ## Compresses `d` to a self-contained block; `exe` as for new_m.
+##
+## The drivers hold the partial byte `c0` (with a leading 1), the bit position,
+## the nibble so far `nib` (with a leading 1) and the coder's state in locals;
+## each byte reads the order-1 context `c4` and the match length that end_byte
+## leaves in `m`.
 pub fn compress(d List[u8], exe int) List[u8]
     mut m := new_m(d.len(), exe)
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
@@ -608,28 +598,41 @@ pub fn compress(d List[u8], exe int) List[u8]
     mut a1 := apm_init(256)
     mut a2 := apm_init(65536)
     mut buf := List[u8]()
-    set_idx(mut m, mut t)
+    set_idx(mut m, mut t, 1)
     mut out := List[u8]()
     mut x1 := 0
     mut x2 := 4294967295
     for byte in d
         b := byte.to_int()
-        mut i := 7
-        while i >= 0
-            q := predict(mut m, t, a1, a2, buf)
-            y := b.shr(i).bit_and(1)
+        c4 := m[1]
+        mlen := m[7]
+        mut c0 := 1
+        mut nib := 1
+        mut bitpos := 0
+        while bitpos < 8
+            q := predict(mut m, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
+            y := b.shr(7 - bitpos).bit_and(1)
             # The coder's x1 <= x2 are below 2^32, so the step is below 2^32.
             xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(q.pr))
             if y == 1
                 x2 = xmid
             else
                 x1 = xmid.wrapping_add(1)
-            learn(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, q, y)
+            learn(mut m, mut t, mut a1, mut a2, q, y, c0, nib)
             while x1.bit_xor(x2).bit_and(4278190080) == 0
                 out.push(x2.shr(24).to_u8())
                 x1 = x1.shl(8).bit_and(4294967295)
                 x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
-            i -= 1
+            # The next bit's slot in each bucket: the nibble so far, with a
+            # leading 1. A new nibble hashes new buckets first (set_idx).
+            c0 = c0.shl(1).wrapping_add(y)
+            nib = nib.shl(1).wrapping_add(y)
+            bitpos += 1
+            if bitpos == 4
+                nib = 1
+                set_idx(mut m, mut t, c0)
+        end_byte(mut m, mut buf, mut mtab, b)
+        set_idx(mut m, mut t, 1)
     out.push(x1.shr(24).to_u8())
     out.push(x1.shr(16).bit_and(255).to_u8())
     out.push(x1.shr(8).bit_and(255).to_u8())
@@ -644,7 +647,7 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
     mut a1 := apm_init(256)
     mut a2 := apm_init(65536)
     mut buf := List[u8]()
-    set_idx(mut m, mut t)
+    set_idx(mut m, mut t, 1)
     mut pos := 0
     mut x := 0
     for _ in 0..4
@@ -653,21 +656,34 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
     mut x1 := 0
     mut x2 := 4294967295
     for _byte in 0..n
-        for _bit in 0..8
-            q := predict(mut m, t, a1, a2, buf)
+        c4 := m[1]
+        mlen := m[7]
+        mut c0 := 1
+        mut nib := 1
+        mut bitpos := 0
+        while bitpos < 8
+            q := predict(mut m, t, a1, a2, buf, c0, c4, bitpos, mlen, nib)
             xmid := x1.wrapping_add(x2.wrapping_sub(x1).shr(12).wrapping_mul(q.pr))
             y := if x <= xmid then 1 else 0
             if y == 1
                 x2 = xmid
             else
                 x1 = xmid.wrapping_add(1)
-            learn(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, q, y)
+            learn(mut m, mut t, mut a1, mut a2, q, y, c0, nib)
             while x1.bit_xor(x2).bit_and(4278190080) == 0
                 x1 = x1.shl(8).bit_and(4294967295)
                 x2 = x2.shl(8).bit_and(4294967295).bit_or(255)
                 nb := if pos < src.len() then src[pos].to_int() else 0
                 x = x.shl(8).bit_and(4294967295).bit_or(nb)
                 pos += 1
+            c0 = c0.shl(1).wrapping_add(y)
+            nib = nib.shl(1).wrapping_add(y)
+            bitpos += 1
+            if bitpos == 4
+                nib = 1
+                set_idx(mut m, mut t, c0)
+        end_byte(mut m, mut buf, mut mtab, c0.wrapping_sub(256))
+        set_idx(mut m, mut t, 1)
     buf
 
 @test fn state_machine_is_closed_and_numbered()
