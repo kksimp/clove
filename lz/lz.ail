@@ -2060,7 +2060,10 @@ fn Dec.bit(mut self, mut p List[int], i int) int
     b
 
 ## The bits of tree `base` from the root until m reaches lim (a power of two):
-## the value plus lim.
+## the value plus lim. Branch-free: `mask` is -1 for a 0 bit and 0 for a 1 bit
+## (the sign of code - bound), and it selects the new rng, code and probability.
+## The probability step is Enc.bit's: p + (2048 - p) >> 5 for a 0 and p - p >> 5
+## for a 1, both as p + (2048 or 31, less p) >> 5 with an arithmetic shift.
 fn Dec.tree(mut self, mut p List[int], base int, lim int) int
     mut rng := self.rng
     mut code := self.code
@@ -2070,15 +2073,13 @@ fn Dec.tree(mut self, mut p List[int], base int, lim int) int
         j := base.wrapping_add(m)
         pr := p[j]
         bound := rng.shr(11).wrapping_mul(pr)
-        if code < bound
-            rng = bound
-            p[j] = pr.wrapping_add((2048).wrapping_sub(pr).shr(5))
-            m = m.shl(1)
-        else
-            code = code.wrapping_sub(bound)
-            rng = rng.wrapping_sub(bound)
-            p[j] = pr.wrapping_sub(pr.shr(5))
-            m = m.shl(1).wrapping_add(1)
+        t := code.wrapping_sub(bound)
+        mask := t.shr(63)
+        nb := rng.wrapping_sub(bound)
+        rng = nb.wrapping_add(bound.wrapping_sub(nb).bit_and(mask))
+        code = t.wrapping_add(bound.bit_and(mask))
+        p[j] = pr.wrapping_add(mask.bit_and(2017).wrapping_add(31).wrapping_sub(pr).shr(5))
+        m = m.shl(1).wrapping_add(1).wrapping_add(mask)
         if rng < TOP
             rng = rng.shl(8)
             code = code.shl(8).bit_or(self.src[q].to_int())
@@ -2089,34 +2090,33 @@ fn Dec.tree(mut self, mut p List[int], base int, lim int) int
     m
 
 ## A literal by tree `base`; when `matched`, the bits of `mb` select the
-## probabilities until the first bit that differs from it.
+## probabilities until the first bit that differs from it: bit k of the literal
+## uses entry 256 + (bit k of mb) * 256 + m while the bits so far equal mb's, and
+## the plain entry m from then on. Bit 8 of the doubled mb is its next bit.
+## Branch-free as in Dec.tree; the matched loop ends on the first differing bit.
 fn Dec.lit(mut self, mut p List[int], base int, mb int, matched bool) int
     mut rng := self.rng
     mut code := self.code
     mut q := self.q
     mut m := 1
     if matched
-        # LZMA's form: `offs` is 256 while the bits so far equal mb's and 0
-        # after the first that differs; bit 8 of the doubled mb is its next bit
         mut mm := mb
-        mut offs := 256
-        while offs != 0 and m < 256
+        mbase := base.wrapping_add(256)
+        mut go := true
+        while go and m < 256
             mm = mm.shl(1)
-            hit := offs
-            offs = offs.bit_and(mm)
-            j := base + offs + hit + m
+            mbit := mm.bit_and(256)
+            j := mbase.wrapping_add(mbit).wrapping_add(m)
             pr := p[j]
             bound := rng.shr(11).wrapping_mul(pr)
-            if code < bound
-                rng = bound
-                p[j] = pr.wrapping_add((2048).wrapping_sub(pr).shr(5))
-                m = m.shl(1)
-                offs = offs.bit_xor(hit)
-            else
-                code = code.wrapping_sub(bound)
-                rng = rng.wrapping_sub(bound)
-                p[j] = pr.wrapping_sub(pr.shr(5))
-                m = m.shl(1).wrapping_add(1)
+            t := code.wrapping_sub(bound)
+            mask := t.shr(63)
+            nb := rng.wrapping_sub(bound)
+            rng = nb.wrapping_add(bound.wrapping_sub(nb).bit_and(mask))
+            code = t.wrapping_add(bound.bit_and(mask))
+            p[j] = pr.wrapping_add(mask.bit_and(2017).wrapping_add(31).wrapping_sub(pr).shr(5))
+            m = m.shl(1).wrapping_add(1).wrapping_add(mask)
+            go = m.bit_and(1).shl(8) == mbit
             if rng < TOP
                 rng = rng.shl(8)
                 code = code.shl(8).bit_or(self.src[q].to_int())
@@ -2125,15 +2125,13 @@ fn Dec.lit(mut self, mut p List[int], base int, mb int, matched bool) int
         j := base.wrapping_add(m)
         pr := p[j]
         bound := rng.shr(11).wrapping_mul(pr)
-        if code < bound
-            rng = bound
-            p[j] = pr.wrapping_add((2048).wrapping_sub(pr).shr(5))
-            m = m.shl(1)
-        else
-            code = code.wrapping_sub(bound)
-            rng = rng.wrapping_sub(bound)
-            p[j] = pr.wrapping_sub(pr.shr(5))
-            m = m.shl(1).wrapping_add(1)
+        t := code.wrapping_sub(bound)
+        mask := t.shr(63)
+        nb := rng.wrapping_sub(bound)
+        rng = nb.wrapping_add(bound.wrapping_sub(nb).bit_and(mask))
+        code = t.wrapping_add(bound.bit_and(mask))
+        p[j] = pr.wrapping_add(mask.bit_and(2017).wrapping_add(31).wrapping_sub(pr).shr(5))
+        m = m.shl(1).wrapping_add(1).wrapping_add(mask)
         if rng < TOP
             rng = rng.shl(8)
             code = code.shl(8).bit_or(self.src[q].to_int())
@@ -2168,12 +2166,12 @@ fn Dec.dist(mut self, mut p List[int], l int) int
         mut v := 0
         mut k := nb - 4
         while k > 0
+            # direct bits, branch-free: mask is -1 for a 0 (code < rng)
             rng = rng.shr(1)
-            if code >= rng
-                code = code.wrapping_sub(rng)
-                v = v.shl(1) + 1
-            else
-                v = v.shl(1)
+            t := code.wrapping_sub(rng)
+            mask := t.shr(63)
+            code = t.wrapping_add(rng.bit_and(mask))
+            v = v.shl(1).wrapping_add(1).wrapping_add(mask)
             if rng < TOP
                 rng = rng.shl(8)
                 code = code.shl(8).bit_or(self.src[q].to_int())
@@ -2182,23 +2180,21 @@ fn Dec.dist(mut self, mut p List[int], l int) int
         d += v.shl(4)
         rb = ALIGN
         na = 4
-    # na bits of a reversed tree, low bit first
+    # na bits of a reversed tree, low bit first, branch-free as in Dec.tree
     mut m := 1
     mut k := 0
     while k < na
-        j := rb + m
+        j := rb.wrapping_add(m)
         pr := p[j]
         bound := rng.shr(11).wrapping_mul(pr)
-        if code < bound
-            rng = bound
-            p[j] = pr.wrapping_add((2048).wrapping_sub(pr).shr(5))
-            m = m.shl(1)
-        else
-            code = code.wrapping_sub(bound)
-            rng = rng.wrapping_sub(bound)
-            p[j] = pr.wrapping_sub(pr.shr(5))
-            m = m.shl(1) + 1
-            d += (1).shl(k)
+        t := code.wrapping_sub(bound)
+        mask := t.shr(63)
+        rest := rng.wrapping_sub(bound)
+        rng = rest.wrapping_add(bound.wrapping_sub(rest).bit_and(mask))
+        code = t.wrapping_add(bound.bit_and(mask))
+        p[j] = pr.wrapping_add(mask.bit_and(2017).wrapping_add(31).wrapping_sub(pr).shr(5))
+        m = m.shl(1).wrapping_add(1).wrapping_add(mask)
+        d = d.wrapping_add(mask.wrapping_add(1).shl(k))
         if rng < TOP
             rng = rng.shl(8)
             code = code.shl(8).bit_or(self.src[q].to_int())
@@ -2210,7 +2206,9 @@ fn Dec.dist(mut self, mut p List[int], l int) int
     d
 
 ## Decodes `n` bytes from a block made by `compress`. A damaged block gives
-## an empty list (the caller checks the length and the CRC).
+## an empty list (the caller checks the length and the CRC). The repeat
+## distances are the locals r0..r3 (distance - 1), `prev` is the last byte out
+## (0 at the start), and the state steps after a literal come from a table.
 pub fn decompress(src List[u8], n int) List[u8]
     if src.len() < 5
         return []
@@ -2226,49 +2224,74 @@ pub fn decompress(src List[u8], n int) List[u8]
     mut dc := Dec(src: s, q: 5, code: code, rng: 4294967295)
     mut p := [1024 for _ in 0..PROBS]
     mut out := zeros(n)
+    lit_next := [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5]
     mut pos := 0
     mut state := 0
-    mut reps := [0, 0, 0, 0]
+    mut prev := 0
+    mut r0 := 0
+    mut r1 := 0
+    mut r2 := 0
+    mut r3 := 0
     while pos < n
         if dc.q > sl
             return []
         ps := pos.bit_and(3)
-        if dc.bit(mut p, IS_MATCH + state * 4 + ps) == 0
-            base := LIT + (if pos > 0 then out[pos - 1].to_int() else 0).shr(4) * 768
-            mb := if pos > reps[0] then out[pos - reps[0] - 1].to_int() else -1
-            out[pos] = dc.lit(mut p, base, mb, state >= 7).to_u8()
+        if dc.bit(mut p, IS_MATCH + state.shl(2).wrapping_add(ps)) == 0
+            base := LIT.wrapping_add(prev.shr(4).wrapping_mul(768))
+            if state < 7
+                prev = dc.lit(mut p, base, 0, false)
+            else
+                # after a match pos > r0, so the matched byte is in range
+                prev = dc.lit(mut p, base, out[pos.wrapping_sub(r0).wrapping_sub(1)].to_int(), true)
+            out[pos] = prev.to_u8()
             pos += 1
-            state = after_lit(state)
+            state = lit_next[state]
             continue
         mut l := 0
         if dc.bit(mut p, IS_REP + state) == 1
             if dc.bit(mut p, IS_G0 + state) == 0
-                if dc.bit(mut p, IS_LONG + state * 4 + ps) == 0
-                    if pos <= reps[0]
+                if dc.bit(mut p, IS_LONG + state.shl(2).wrapping_add(ps)) == 0
+                    if pos <= r0
                         return []
-                    out[pos] = out[pos - reps[0] - 1]
+                    out[pos] = out[pos.wrapping_sub(r0).wrapping_sub(1)]
+                    prev = out[pos].to_int()
                     pos += 1
-                    state = after_short(state)
+                    state = if state < 7 then 9 else 11
                     continue
             elif dc.bit(mut p, IS_G1 + state) == 0
-                rep_front(mut reps, 1)
+                t := r1
+                r1 = r0
+                r0 = t
+            elif dc.bit(mut p, IS_G2 + state) == 0
+                t := r2
+                r2 = r1
+                r1 = r0
+                r0 = t
             else
-                rep_front(mut reps, 2 + dc.bit(mut p, IS_G2 + state))
+                t := r3
+                r3 = r2
+                r2 = r1
+                r1 = r0
+                r0 = t
             l = dc.mlen(mut p, LEN_REP, ps) + 2
-            state = after_rep(state)
+            state = if state < 7 then 8 else 11
         else
             l = dc.mlen(mut p, LEN_MATCH, ps)
-            rep_push(mut reps, dc.dist(mut p, l))
+            r3 = r2
+            r2 = r1
+            r1 = r0
+            r0 = dc.dist(mut p, l)
             l += 2
-            state = after_match(state)
-        at := pos - reps[0] - 1
+            state = if state < 7 then 7 else 10
+        at := pos - r0 - 1
         if at < 0 or pos + l > n
             return []
         mut k := 0
         while k < l
-            out[pos + k] = out[at + k]
+            out[pos.wrapping_add(k)] = out[at.wrapping_add(k)]
             k += 1
-        pos += l
+        pos = pos.wrapping_add(l)
+        prev = out[pos.wrapping_sub(1)].to_int()
     out
 
 @test fn roundtrips_text()
