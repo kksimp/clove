@@ -42,7 +42,7 @@ than the one below it:
 | -2 | fast, 1 MB, parse 2 | 61,637,695 | 6.2 | 2.5 | 1.8 |
 | -3 | fast, 1 MB, parse 3 (`-m fast`, the default) | 59,796,097 | 9.6 | 3.7 | 1.7 |
 | -4 | lz, 4 MB, level 4 | 55,468,148 | 20.9 | 8.9 | 4.6 |
-| -5 | opt, 4 MB, depth 4 | 53,223,424 | 55.1 | 20.4 | 3.9 |
+| -5 | lz, 4 MB, level 7 | 53,858,417 | 39.9 | 15.7 | 4.4 |
 | -6 | opt, 4 MB, depth 32 (`-m opt`) | 51,352,318 | 91.3 | 31.1 | 3.9 |
 | -7 | opt, 16 MB, depth 32 | 50,530,305 | 108.9 | 109.4 | 3.5 |
 | -8 | max, 4 MB (`-m max`) | 46,074,505 | 257.9 | 90.4 | 270.0 |
@@ -50,7 +50,9 @@ than the one below it:
 
 Settings measured and left off the ladder: `-m lz` (level 5, 1 MB: 56,370,282 bytes, 20.7
 CPU s), lz level 2 at 1 MB (57,757,329, 12.7), lz level 6 at 4 MB (54,900,241, 33.2), opt
-depth 8 and 16 at 4 MB (52,415,940, 66.7 and 51,683,697, 81.1).
+depth 4, 8 and 16 at 4 MB (53,223,424, 55.1; 52,415,940, 66.7; 51,683,697, 81.1). The -5 row
+is from main 9ac3334; opt depth 4 held -5 before lz level 7 existed and is bigger than lz
+on the two text files.
 
 -7 and -9 cost about the CPU of the level below them, but on inputs under 64 MB they use
 fewer cores (one 16 MB block per core), so their wall time is about three times longer here.

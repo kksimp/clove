@@ -3378,7 +3378,7 @@ fn block_of(engine int) int
     if engine == 1 or engine == 3 then BLOCK_MAX else BLOCK_FAST
 
 ## Level -1..-9 as (engine, block, level); the third value is the engine's own setting:
-## fast's parse level (1 to 3), lz's level (1 to 6), opt's search depth (its skip is a
+## fast's parse level (1 to 3), lz's level (1 to 8), opt's search depth (its skip is a
 ## quarter of it); 0 is the engine's default (fast 3, lz 5, opt 32). On the bench corpus
 ## each level is smaller than the one below it and costs more CPU (-9 costs what -8 does).
 fn ladder(lvl int)(int, int, int)
@@ -3391,7 +3391,7 @@ fn ladder(lvl int)(int, int, int)
     if lvl == 4
         return (2, BLOCK_MAX, 4)
     if lvl == 5
-        return (3, BLOCK_MAX, 4)
+        return (2, BLOCK_MAX, 7)
     if lvl == 6
         return (3, BLOCK_MAX, 32)
     if lvl == 7
