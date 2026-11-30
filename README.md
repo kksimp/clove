@@ -31,30 +31,32 @@ depend on it.
 
 ## Levels
 
-`-1` to `-9` pick an engine, a block size and a search depth (`ladder` in clove.ail); `-b`
-still overrides the block. On the 15-file Linux bench corpus (`tools/corpus-linux.sh`, 191 MB),
-4 cores, 2026-11-29, each level is no bigger than the one below it:
+`-1` to `-9` pick an engine, a block size and the engine's own level (`ladder` in clove.ail);
+`-b` still overrides the block. On the 15-file Linux bench corpus (`tools/corpus-linux.sh`,
+191 MB, 22 MB of it incompressible), 4 cores, main fc730de, 2026-11-30, each level is smaller
+than the one below it:
 
-| level | engine, block, depth | bytes | CPU s | wall s |
-|---|---|---:|---:|---:|
-| -1 | fast, 1 MB, 4 | 63,922,351 | 10.0 | 3.6 |
-| -2 | fast, 1 MB, 8 (`-m fast`, the default) | 63,193,818 | 10.3 | 3.6 |
-| -3 | fast, 1 MB, 16 | 62,694,458 | 11.9 | 4.2 |
-| -4 | lz, 1 MB (`-m lz`) | 58,008,492 | 23.8 | 7.5 |
-| -5 | opt, 1 MB, 8 | 54,235,106 | 71.9 | 21.0 |
-| -6 | opt, 4 MB, 16 | 52,338,536 | 91.0 | 31.6 |
-| -7 | opt, 16 MB, 32 | 50,852,395 * | 133.5 * | 134.2 * |
-| -8 | max, 4 MB (`-m max`) | 46,725,388 | 312.0 | 105.4 |
-| -9 | max, 16 MB | 46,257,839 | 305.2 | 307.7 |
+| level | engine, block, engine level | bytes | CPU s | wall s | decode CPU s |
+|---|---|---:|---:|---:|---:|
+| -1 | fast, 1 MB, parse 1 | 65,233,295 | 5.0 | 3.9 | 1.7 |
+| -2 | fast, 1 MB, parse 2 | 61,637,695 | 6.2 | 2.5 | 1.8 |
+| -3 | fast, 1 MB, parse 3 (`-m fast`, the default) | 59,796,097 | 9.6 | 3.7 | 1.7 |
+| -4 | lz, 4 MB, level 4 | 55,468,148 | 20.9 | 8.9 | 4.6 |
+| -5 | opt, 4 MB, depth 4 | 53,223,424 | 55.1 | 20.4 | 3.9 |
+| -6 | opt, 4 MB, depth 32 (`-m opt`) | 51,352,318 | 91.3 | 31.1 | 3.9 |
+| -7 | opt, 16 MB, depth 32 | 50,530,305 | 108.9 | 109.4 | 3.5 |
+| -8 | max, 4 MB (`-m max`) | 46,074,505 | 257.9 | 90.4 | 270.0 |
+| -9 | max, 16 MB | 45,624,184 | 251.6 | 253.5 | 260.8 |
 
-`-m opt` is opt in 4 MB blocks at depth 32 (52,224,267 bytes, 95.3 CPU s, 32.8 s at 4e5070f).
--7 and -9 cost little more CPU than the level below them, but on inputs under 64 MB they use
+Settings measured and left off the ladder: `-m lz` (level 5, 1 MB: 56,370,282 bytes, 20.7
+CPU s), lz level 2 at 1 MB (57,757,329, 12.7), lz level 6 at 4 MB (54,900,241, 33.2), opt
+depth 8 and 16 at 4 MB (52,415,940, 66.7 and 51,683,697, 81.1).
+
+-7 and -9 cost about the CPU of the level below them, but on inputs under 64 MB they use
 fewer cores (one 16 MB block per core), so their wall time is about three times longer here.
-On one 84 MB input (dict, xml, pkgdb, table and logs joined) -7 is 2.9% smaller than `-m opt`
-(11,933,705 against 12,293,099 bytes) at 33 s against 15 s wall and less peak memory (1.7
-against 1.9 GB), where 7z -mx9 is 11,723,191 bytes in 31 s. (* -7 and the 84 MB figures
-are from main 221e33b, where `-m opt` is 51,557,671 bytes, 129.0 CPU s, 44.1 s; the other
-rows are from 4e5070f, before the faster finders and the data filters.)
+On one 84 MB input (dict, xml, pkgdb, table and logs joined; main 221e33b) -7 was 2.9% smaller
+than `-m opt` (11,933,705 against 12,293,099 bytes) at 33 s against 15 s wall, where 7z -mx9
+is 11,723,191 bytes in 31 s.
 
 ## Archive format (`CLV7`)
 
