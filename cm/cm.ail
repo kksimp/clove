@@ -42,6 +42,8 @@ MIXCAP := 12
 MS4_K := 1
 MS4_WARM := 0
 MS4_IL := 0
+## A part is at least this long (K drops for a short block).
+MS4_MINPART := 1
 
 ## squash/stretch as in the lpaq family: 12-bit probabilities, logits in -2047..2047.
 SQ := [
@@ -491,10 +493,11 @@ fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
 
 ## Compresses `d` to a self-contained block; `exe` as for new_m.
 pub fn compress(d List[u8], exe int) List[u8]
-    if MS4_K > 1 and d.len() >= 1048576
+    ms4k := MS4_K.min(d.len() / MS4_MINPART)
+    if ms4k > 1 and d.len() >= 1048576
         if MS4_IL > 0
             return compress_il(d, exe)
-        return compress_k(d, exe, MS4_K, MS4_WARM)
+        return compress_k(d, exe, ms4k, MS4_WARM)
     mut m := new_m(d.len(), exe)
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
     mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
@@ -523,7 +526,7 @@ pub fn compress(d List[u8], exe int) List[u8]
 
 ## Decodes `n` bytes. A damaged block gives wrong bytes, which the caller's CRC catches.
 pub fn decompress(src List[u8], n int, exe int) List[u8]
-    if MS4_K > 1 and n >= 1048576
+    if MS4_K.min(n / MS4_MINPART) > 1 and n >= 1048576
         if MS4_IL > 0
             return decompress_il(src, n, exe)
         return decompress_k(src, n, exe)
