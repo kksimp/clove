@@ -73,13 +73,17 @@ fn h4(d List[u8], pos int) int
 ## The bytes `choose` looks at: up to eight 16 KB slices spread over the block, joined
 ## (the whole block when it is at most 128 KB).
 pub fn sample(d List[u8]) List[u8]
-    n := d.len()
+    sample_at(d, 0, d.len())
+
+## `sample` of `d[lo..hi]`, copying only the sampled bytes.
+pub fn sample_at(d List[u8], lo int, hi int) List[u8]
+    n := hi - lo
     if n <= SLICE * SLICES
-        return d
+        return d[lo..hi]
     mut out := List[u8]()
     for s in 0..SLICES
-        lo := (n - SLICE) * s / (SLICES - 1)
-        out.extend(d[lo..lo + SLICE])
+        a := lo + (n - SLICE) * s / (SLICES - 1)
+        out.extend(d[a..a + SLICE])
     out
 
 ## `delta` on `d[lo..hi]` written into `out` (a copy of `d`) in place; the first
@@ -183,8 +187,8 @@ fn repeats_pm(s List[u8], whole bool) int
 ## also takes the order-0 entropy under 85% of the raw. On the bench every run that fast
 ## codes over 1% bigger with delta fails this, and every run it codes over 1% smaller
 ## passes (font tables, audio, image, lib data).
-pub fn lz_keeps(d List[u8], stride int) bool
-    st := stats(d, stride)
+pub fn lz_keeps(d List[u8], lo int, hi int, stride int) bool
+    st := stats(d, lo, hi, stride)
     st[1] > st[0] and (st[1] - st[0] >= 20 or st[2] < 850)
 
 ## For cm (max), which models repeats and structure itself: 1 keeps delta on `d`, 0 drops
@@ -196,8 +200,8 @@ pub fn lz_keeps(d List[u8], stride int) bool
 ## cm's contexts find nothing in the raw bytes). A run 10% to 15% repeating with entropy
 ## under 90% is undecided. On the bench (c16, mixed) cm codes every dropped run 2% to
 ## 139% bigger with delta, and every kept one 10% to 62% smaller.
-pub fn cm_keeps(d List[u8], stride int) int
-    st := stats(d, stride)
+pub fn cm_keeps(d List[u8], lo int, hi int, stride int) int
+    st := stats(d, lo, hi, stride)
     a := st[0]
     rise := st[1] - st[0]
     h := st[2]
@@ -211,12 +215,12 @@ pub fn cm_keeps(d List[u8], stride int) int
         return 1
     0
 
-## Per mille, on the sample of `d`: positions repeating a four-byte string before delta
+## Per mille, on the sample of `d[lo..hi]`: positions repeating a four-byte string before delta
 ## with `stride`, the same after it, and the order-0 entropy after delta against before.
-fn stats(d List[u8], stride int) List[int]
-    s := sample(d)
+fn stats(d List[u8], lo int, hi int, stride int) List[int]
+    s := sample_at(d, lo, hi)
     f := delta(s, stride, true)
-    whole := d.len() <= SLICE * SLICES
+    whole := hi - lo <= SLICE * SLICES
     mut raw := [0 for _ in 0..256]
     mut res := [0 for _ in 0..256]
     for i in 0..s.len()

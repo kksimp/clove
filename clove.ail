@@ -210,8 +210,8 @@ TRIAL_PCT := 98
 ## `stride`, by the margin TRIAL_PCT: with the fast engine for fast, with lz level 1 for
 ## the lz engines (its greedy parse ranks the two like opt does). About an eighth of a
 ## 1 MB block coded twice with a quick engine, against coding the block twice.
-fn delta_wins(blk List[u8], stride int, engine int) bool
-    s := filt.sample(blk)
+fn delta_wins(blk List[u8], lo int, hi int, stride int, engine int) bool
+    s := filt.sample_at(blk, lo, hi)
     f := filt.delta(s, stride, true)
     trial_size(
         f,
@@ -301,7 +301,7 @@ fn cm_runs(blk List[u8], pl List[int]) List[List[int]]
     for j in 0..pl.len() / 2
         len := pl[2 * j]
         c := pl[2 * j + 1]
-        v := if c.bit_and(15) == 3 then filt.cm_keeps(blk[lo..lo + len], c.shr(4)) else 1
+        v := if c.bit_and(15) == 3 then filt.cm_keeps(blk, lo, lo + len, c.shr(4)) else 1
         push_seg(mut on, len, if v > 0 then c else 0)
         push_seg(mut off, len, if v == 1 then c else 0)
         lo += len
@@ -315,30 +315,43 @@ fn fast_runs(blk List[u8], pl List[int]) List[int]
     for j in 0..pl.len() / 2
         len := pl[2 * j]
         c := pl[2 * j + 1]
-        keep := c.bit_and(15) != 3 or filt.lz_keeps(blk[lo..lo + len], c.shr(4))
+        keep := c.bit_and(15) != 3 or filt.lz_keeps(blk, lo, lo + len, c.shr(4))
         push_seg(mut out, len, if keep then c else 0)
         lo += len
     out
 
 ## Drops the delta segments that lose the quick trial (delta_wins) for opt (fast takes
-## fast_runs). When
-## delta runs remain beside other data, the whole block is tried too (whole_trial): a
-## run can win alone yet lose the matches it had with the rest of the block (font
-## tables: opt 2.7% bigger without this).
+## fast_runs). When delta runs remain beside other data, a run can win alone yet lose the
+## matches it had with the rest of the block (font tables: opt 2.7% bigger without a
+## check). A block up to 1 MB is then tried whole (whole_trial); a larger one drops its
+## delta runs shorter than LONG_RUN instead, since two fast passes over a 4 MB block leave
+## about 130 MB of garbage per block in flight (peak memory at -b 4096). On the bench the
+## two rules pick the same plans at 4 MB.
 fn trial(blk List[u8], pl List[int], engine int) List[int]
     if engine == 4
         return fast_runs(blk, pl)
     p1 := run_trial(blk, pl, engine)
     if not has_delta(p1) or p1.len() == 2
         return p1
-    whole_trial(blk, p1)
+    if blk.len() <= BLOCK_FAST
+        return whole_trial(blk, p1)
+    mut out := List[int]()
+    for j in 0..p1.len() / 2
+        c := p1[2 * j + 1]
+        short := c.bit_and(15) == 3 and p1[2 * j] < LONG_RUN
+        push_seg(mut out, p1[2 * j], if short then 0 else c)
+    out
+
+## A delta run beside other data in a block over 1 MB stays only from this length up.
+LONG_RUN := 262144
 
 ## The whole block with and without the plan's delta runs, coded by the fast engine
 ## (about a tenth of opt's time, and it ranks the two like opt on the bench blocks);
 ## the delta runs stay when they win by TRIAL_PCT.
 fn whole_trial(blk List[u8], p1 List[int]) List[int]
     p2 := no_delta(p1)
-    ca := trial_size(apply(blk, p2, true), 4)
+    # with no filter left, the block itself is coded (no copy)
+    ca := if has_filter(p2) then trial_size(apply(blk, p2, true), 4) else trial_size(blk, 4)
     cb := trial_size(apply(blk, p1, true), 4)
     if cb * 100 < ca * TRIAL_PCT then p1 else p2
 
@@ -348,7 +361,7 @@ fn run_trial(blk List[u8], pl List[int], engine int) List[int]
     for j in 0..pl.len() / 2
         len := pl[2 * j]
         c := pl[2 * j + 1]
-        keep := c.bit_and(15) != 3 or delta_wins(blk[lo..lo + len], c.shr(4), engine)
+        keep := c.bit_and(15) != 3 or delta_wins(blk, lo, lo + len, c.shr(4), engine)
         push_seg(mut out, len, if keep then c else 0)
         lo += len
     out
