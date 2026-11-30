@@ -14,7 +14,8 @@
 | Shared learned prior | planned, not built |
 | Per-block automatic engine choice | planned (the engine byte exists; the writer uses `-m`) |
 | Executable filters (chosen per block from content) and delta filter for sampled data | implemented |
-| Wider instruction conversions (jcc, RIP-relative, ADRP); deflate-inside recompression | planned |
+| RIP-relative (x86-64) and ADRP (ARM64) conversions | implemented (conditional jumps measured worse) |
+| Deflate-inside recompression | planned |
 
 Everything below "The design" describes the target; the table says what exists.
 
