@@ -477,15 +477,16 @@ fn learn(
 ## inlined: on its own the loop keeps its values in registers.
 fn mix_learn(mut m List[int], sela int, selb int, seld int, y int, dota int, dotb int, dotd int)
     y12 := y.shl(12)
-    mut ea := y12.wrapping_sub(m[SQT + 2047 + dota]).wrapping_mul(MIXLR)
-    mut eb := y12.wrapping_sub(m[SQT + 2047 + dotb]).wrapping_mul(MIXLR)
-    mut ed := y12.wrapping_sub(m[SQT + 2047 + dotd]).wrapping_mul(MIXLR)
-    if ea <= SKIP and ea >= -SKIP
-        ea = 0
-    if eb <= SKIP and eb >= -SKIP
-        eb = 0
-    if ed <= SKIP and ed >= -SKIP
-        ed = 0
+    e1 := y12.wrapping_sub(m[SQT + 2047 + dota]).wrapping_mul(MIXLR)
+    e2 := y12.wrapping_sub(m[SQT + 2047 + dotb]).wrapping_mul(MIXLR)
+    e3 := y12.wrapping_sub(m[SQT + 2047 + dotd]).wrapping_mul(MIXLR)
+    # Selects, not branches: the error is kept beyond +-SKIP.
+    h1 := if e1 > SKIP then e1 else 0
+    ea := if e1 < -SKIP then e1 else h1
+    h2 := if e2 > SKIP then e2 else 0
+    eb := if e2 < -SKIP then e2 else h2
+    h3 := if e3 > SKIP then e3 else 0
+    ed := if e3 < -SKIP then e3 else h3
     # Most bits move all three rows or none; a row whose error is 0 is left out.
     if ea != 0 and eb != 0 and ed != 0
         for k in 0..NIN
