@@ -686,6 +686,8 @@ SP_SIZE := 19497
 ## the best step from 560 (score, code, length, planned repeat 0 length).
 SC_D := 280
 SC_R := 560
+TRIAL := 131072
+TRIAL_PCT := 103
 
 ## Every match at `pos` along the chain of at least `minl` bytes that is longer
 ## than the ones before it, into cc as (length, distance - 1), nearest first;
@@ -982,7 +984,15 @@ fn compress_strong(d List[u8], kn List[int]) List[u8]
     mut plan := 0
     mut rv := 0
     mut fl := 0
+    # Level 6's size for the first TRIAL bytes. If this parse is over TRIAL_PCT% of it
+    # there, the block falls back to level 6 (fixed-stride records can hold this parse on
+    # repeat 0 and literals, 57% bigger on a 12-byte table).
+    mut trial := if n >= 2 * TRIAL then compress(d[0..TRIAL], 6).len() else -1
     while pos < n
+        if trial >= 0 and pos >= TRIAL
+            if e.out.len() * 100 > trial * TRIAL_PCT
+                return compress(d, 6)
+            trial = -1
         if pos >= nref
             rv = if rk >= 0 then rk else la.shr(8) * -rk / 16
             fl = if fol == 0 then -1 else la.shr(8)
@@ -1078,6 +1088,11 @@ fn compress_strong(d List[u8], kn List[int]) List[u8]
         miss = 0
     for _ in 0..5
         e.shift_low()
+    # A block too short for the trial is coded at level 6 as well, and the smaller kept.
+    if trial < 0 and n < 2 * TRIAL
+        alt := compress(d, 6)
+        if alt.len() < e.out.len()
+            return alt
     e.out
 
 ## ---- optimal parsing (level 9) ----
@@ -2393,6 +2408,30 @@ pub fn decompress(src List[u8], n int) List[u8]
 
 ## Fixed-width records with a changed field each: levels 7 and 8 plan a literal then
 ## repeat 0 after a match; the planned steps must code what they cover.
+## Little-endian u32 x onto d.
+fn push_u32(mut d List[u8], x int)
+    for k in 0..4
+        d.push(x.shr(8 * k).bit_and(255).to_u8())
+
+## Fixed 12-byte records (u32 i, u32 i * 7 % 1000, f32 i / 2), where a price-only parse
+## stays on repeat 0 and literals and comes out 8% bigger than level 6: levels 7 and 8
+## must not be bigger than level 6 (the trial in compress_strong).
+@test fn strong_levels_fixed_stride_records()
+    mut d := List[u8]()
+    for i in 0..30000
+        push_u32(mut d, i)
+        push_u32(mut d, i * 7 % 1000)
+        # f32 bits of i / 2: exponent and mantissa from the bit length of i
+        mut k := 0
+        while i.shr(k + 1) > 0
+            k += 1
+        push_u32(mut d, if i == 0 then 0 else (k + 126).shl(23) + (i - 1.shl(k)).shl(23 - k))
+    l6 := compress(d, 6).len()
+    for level in [7, 8]
+        c := compress(d, level)
+        assert(c.len() <= l6)
+        assert_eq(decompress(c, d.len()), d)
+
 @test fn strong_levels_roundtrip_records()
     mut d := List[u8]()
     for i in 0..4000
