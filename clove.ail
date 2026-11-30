@@ -138,6 +138,10 @@ struct Packed
     crcs List[int]
     engines List[int]
     index List[int]
+    ## The rebuilt entry of the block before the batch (empty when none was asked for),
+    ## and the length of the last block's entry inside `index`.
+    fix List[int]
+    last_ent int
 
 fn to_ints(b bytes) List[int]
     mut out := List[int]()
@@ -603,8 +607,14 @@ fn code_list(
     used = engine
     code(src, engine, kind, fdepth, odepth, oskip, mut scr)
 
-fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]) Packed
+fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int], prev bytes) Packed
     nb := nblocks(data.len(), bsize)
+    # `prev` is the block before `data` (empty when there is none or it is not wanted): its
+    # search entry is built again here, now that the two bytes after it are known, so a
+    # block's filter holds the trigrams that cross into the next block whatever the batch
+    # length (which follows the thread count). One entry per batch, built before the lanes start.
+    joined := if prev.len() > 0 then prev + data[0..data.len().min(2)] else b""
+    plen := prev.len()
     lvl := (env.get("CLOVE_LEVEL") else "{depth}").to_int() else depth
     od := opt_depths(lvl)
     fdepth := if lvl > 0 then lvl else if engine == 2 then 5 else 3
@@ -614,13 +624,15 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
     mut parts := [b"" for _ in 0..nb]
     mut crcs := [0 for _ in 0..nb]
     mut engs := [0 for _ in 0..nb]
-    mut ents := [List[int]() for _ in 0..nb]
+    mut ents := [List[int]() for _ in 0..nb + 1]
     # One lane per pool thread; each takes the next block until none is left, so a slow
     # block holds up no other lane, and keeps one set of opt match-finder tables for all
     # its blocks (`lz.OptScratch`, zeroed per block). A block's bytes do not depend on
     # which lane codes it.
     lanes := task.threads().min(nb).max(1)
     next := Atomic(0)
+    if plen > 0
+        ents[nb] = search.entry(joined, 0, plen)
     par for _ in 0..lanes
         mut scr := lz.opt_scratch()
         mut i := next.add(1)
@@ -655,9 +667,17 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
         for i in 0..nb
     ]
     mut index := List[int]()
-    for e in ents
-        index.extend(e)
-    Packed(parts: parts, clens: clens, crcs: crcs, engines: engines, index: index)
+    for i in 0..nb
+        index.extend(ents[i])
+    Packed(
+        parts: parts,
+        clens: clens,
+        crcs: crcs,
+        engines: engines,
+        index: index,
+        fix: ents[nb],
+        last_ent: if nb > 0 then ents[nb - 1].len() else 0,
+    )
 
 ## Decodes blocks `first..last` (positions in the arrays) on all cores; `data` holds
 ## the archive bytes from archive offset `base`. The result has one entry per block of
@@ -1371,6 +1391,10 @@ struct Writer
     crcs List[int]
     engines List[int]
     index List[int]
+    ## The last packed block when the stream may go on, and the length of its entry in
+    ## `index`: the next `pack_out` rebuilds that entry (see `pack`).
+    tail bytes
+    tail_ent int
 
 ## Bytes in one batch: `add` packs when `buf` reaches it.
 fn Writer.batch(self) int
@@ -1385,9 +1409,20 @@ fn Writer.room(self) int
 ## appends the packed blocks to the temporary file one by one.
 fn Writer.pack_out(mut self, data bytes) ! fs.IoError
     nb := nblocks(data.len(), self.bsize)
-    p := pack(data, self.bsize, self.engine, self.trade, self.depth, self.kinds[0..nb])
+    p := pack(data, self.bsize, self.engine, self.trade, self.depth, self.kinds[0..nb], self.tail)
     for q in p.parts
         fs.append_bytes(self.tmp, q)?
+    if p.fix.len() > 0
+        # The entry of the block before this batch, rebuilt with the bytes after it.
+        self.index = self.index[0..self.index.len() - self.tail_ent]
+        self.index.extend(p.fix)
+    self.tail_ent = p.last_ent
+    # Keep a copy of the last block when more may follow it, so the batch is not held.
+    ts := (nb - 1) * self.bsize
+    self.tail = if data.len() % self.bsize == 0 then bytes.from_list([
+        data[k]
+        for k in ts..data.len()
+    ]) else b""
     self.clens.extend(p.clens)
     self.crcs.extend(p.crcs)
     self.engines.extend(p.engines)
@@ -1702,6 +1737,8 @@ fn cmd_add(
         crcs: [],
         engines: [],
         index: [],
+        tail: b"",
+        tail_ent: 0,
     )
     # The read plan: files that fit one block are read ahead, a load (at most one batch
     # of bytes, no bigger file inside) at a time; load k + 1 is read by tasks on all
@@ -3277,7 +3314,7 @@ fn cmd_bench(path str, bsize int, engine int, trade int, depth int) ! CloveError
     nb := nblocks(data.len(), bsize)
     kind := exe.detect(data)
     t0 := time.now_ms()
-    p := pack(data, bsize, engine, trade, depth, [kind for _ in 0..nb])
+    p := pack(data, bsize, engine, trade, depth, [kind for _ in 0..nb], b"")
     mut all := List[u8]()
     for q in p.parts
         all.extend(byte_list(q))
@@ -3567,6 +3604,24 @@ fn same_file(a str, b str) bool ! fs.IoError
     for f in a.files
         assert(not f.name.ends_with(".bin"))
     assert(a.files.len() >= 3)
+
+## A match that starts in a block's last two bytes is found from that block's filter,
+## also when the block ends an add batch (the batch length follows the thread count).
+@needs(fs) @test fn matches_across_every_block_boundary_are_indexed()
+    root := "{TEST_DIR}/cross"
+    fs.make_dir("{root}/in")?
+    mut xs := List[u8]()
+    for i in 0..300000
+        at := i % 4096
+        v := if at == 4094 then 81 else if at == 4095 then 90 else if at == 0
+            and i > 0 then 88 else if i % 9 == 8 then 10 else 97 + i % 9 % 7
+        xs.push(v.to_u8())
+    fs.write_bytes("{root}/in/a.txt", bytes.from_list(xs))?
+    arc := "{root}/t.clove"
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
+    r := run_grep(arc, "QZX", false, false, 1000, "")?
+    assert(r.indexed)
+    assert_eq(r.hits.len(), 73)
 
 ## Small files share blocks; grep still names the file and numbers lines from its start.
 @needs(fs) @test fn solid_blocks_keep_files_and_line_numbers_apart()
