@@ -1,7 +1,8 @@
 #!/bin/bash
 # Search layer smoke test: archive a corpus, then check `grep`, `describe`, `read` and `serve`
 # against grep(1) and the files themselves.
-#   tools/smoke-search.sh            AIL=/path/to/ail (default ../ail)
+#   tools/smoke-search.sh            AIL=/path/to/ail (default ../ail); CLOVE=/path/to/binary uses
+#                                    that build instead of building clove.ail once
 # Prints only failures; the last line is `SMOKE GREEN` or `SMOKE RED (N)`.
 set -u
 cd "$(git rev-parse --show-toplevel)"
@@ -10,7 +11,10 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/clove-smoke.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 fails=0
 red() { fails=$((fails+1)); echo "RED $1"; }
-clove() { "$ail" run clove.ail "$@"; }
+# One build, then the binary for every command (`ail run` per command took about 45 s).
+bin=${CLOVE:-$tmp/clove}
+[ -n "${CLOVE:-}" ] || "$ail" build clove.ail -o "$bin" >/dev/null 2>&1 || { echo "RED build"; echo "SMOKE RED (1)"; exit 1; }
+clove() { "$bin" "$@"; }
 
 cp clove.ail README.md docs/design.md "$tmp/" 2>/dev/null
 head -c 300000 /dev/urandom > "$tmp/random.bin"
@@ -33,9 +37,13 @@ for bs in 4 32 128; do
 done
 
 a="$tmp/t4.clove"
-want=$(grep -c -F "needle-that-is-absent" "$tmp/long.txt")
-clove grep --json "$a" "needle-that-is-absent" | grep -q '"decoded": 0' || red "an absent text should decode no block"
-clove describe --json "$a" | grep -q '"kind": "binary"' || red "random.bin should be binary"
+# An absent text decodes no block only where every block has a filter: a block holding a
+# NUL byte has none (CLX2), so it is a candidate whenever it also holds a text file. The
+# check uses an archive of text files only.
+clove a -b 4 "$tmp/text4.clove" "$tmp/clove.ail" "$tmp/README.md" "$tmp/long.txt" >/dev/null || red "add text4"
+clove grep --json "$tmp/text4.clove" "needle-that-is-absent" | grep -q '"decoded": 0' || red "an absent text should decode no block"
+# describe reports content per file (CLV7 keeps a NUL flag per file)
+clove describe --json "$a" | grep -q '"content": "binary"' || red "random.bin should be binary"
 clove read "$a" "${tmp#/}/long.txt" --range 100:200 --out "$tmp/part" >/dev/null
 head -c 200 "$tmp/long.txt" | tail -c 100 | cmp -s - "$tmp/part" || red "read --range"
 
