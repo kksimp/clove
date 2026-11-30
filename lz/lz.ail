@@ -945,6 +945,13 @@ fn strong_step(
 ## literal then the best step at pos + 1, and so on for the lazy steps, by total
 ## score from pos. A step's planned literal and repeat 0 are taken next when they
 ## still score below the best step found there.
+## Known limits on raw (unfiltered) bytes, where this can code bigger than level 6:
+## a loss that builds up past the first TRIAL bytes, which the trial can't see.
+## Inputs that repeat exactly at one far distance (a PCM channel that repeats with
+## the waveform, coded as alternating repeat 0 and literals; raw audio.wav at 1 MB
+## blocks is 0.85% over level 6) and noisy pixels that level 6 codes as short
+## matches (raw image.ppm is 4% over: the byte value of 11/16 leans to literals).
+## The CLI delta-filters both, and there this wins.
 fn compress_strong(d List[u8], kn List[int]) List[u8]
     n := d.len()
     # low-entropy blocks (delta residuals) as in compress: their own depths
