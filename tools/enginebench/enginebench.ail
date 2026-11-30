@@ -3,7 +3,7 @@
 ## change and for checking that it kept the bytes.
 ##   enginebench MODE FILE [BLOCK_KB] [RUNS]
 ## MODE is fast, lz or opt, with the settings `clove a -m MODE` uses, fastN for
-## `fast.compress_level(blk, N)`, lz1 to lz6 for lz at that level, or opt4 to opt7
+## `fast.compress_level(blk, N)`, lz1 to lz8 for lz at that level, or opt4 to opt7
 ## for opt at depth and skip 4/1, 8/2, 16/4 and 32/8 (opt7 is opt). BLOCK_KB defaults
 ## to 4096 and RUNS to 1; the times are the fastest of RUNS.
 ## Prints one line: MODE, packed bytes, compress ms, decompress ms and `sum`, a hash of
@@ -43,7 +43,7 @@ fn main() !
     m0 := args[0]
     opts := m0 == "opt" or m0 == "opt4" or m0 == "opt5" or m0 == "opt6" or m0 == "opt7"
     if args.len() < 2 or (not m0.starts_with("fast") and not m0.starts_with("lz") and not opts)
-        print("usage: enginebench fast|fastN|lz|lz1..lz6|opt|opt4..opt7 FILE [BLOCK_KB] [RUNS]")
+        print("usage: enginebench fast|fastN|lz|lz1..lz8|opt|opt4..opt7 FILE [BLOCK_KB] [RUNS]")
         return
     mode := args[0]
     data := fs.read_bytes(args[1])?

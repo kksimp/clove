@@ -578,6 +578,8 @@ pub fn compress(d List[u8], level int) List[u8]
     if level >= 9
         mut sc := opt_scratch()
         return compress_opt(d, 32, 8, mut sc)
+    if level >= 7
+        return compress_strong(d, strong_knobs(level))
     n := d.len()
     lazy := lazy_of(level)
     # Low-entropy blocks (delta-filtered pixels and samples, under 3 bits a byte) are
@@ -641,6 +643,438 @@ pub fn compress(d List[u8], level int) List[u8]
         l := t.bit_and(511)
         state = e.emit(d, pos, state, mut reps, t.shr(9).bit_and(2147483647), l)
         pos += l
+        miss = 0
+    for _ in 0..5
+        e.shift_low()
+    e.out
+
+## ---- levels 7 and 8: the lazy parser by price ----
+## Levels 7 and 8 score each step by its price under the coder's current
+## probabilities less `rv` (1/16 bit) for each byte it covers, over every repeat
+## and every match along the chain longer than the one before it, and parse lazily
+## by total score. kn holds the knobs (strong_knobs), by index: 0 chain depth, 1
+## depth at a lazy step, 2 lazy steps, 3 the length taken without lazy steps, 4 rv
+## or, when negative, -rv/16 of the recent literal price (set at each refresh), 5
+## positions between price refreshes, 6 1 to take a repeat without lazy steps, 7 1
+## to plan a literal then repeat 0 after a step, 8 and 9 the literal runs after
+## which every 2nd and then every 4th position is searched, 10 refreshes per
+## literal price refresh, 11 and 12 the depths of 0 and 1 for low-entropy blocks.
+## Tuned on the c16 corpus at 4 MB blocks: level 7 about 1.2x lz level 6's CPU,
+## level 8 about 1.5x.
+fn strong_knobs(level int) List[int]
+    if level <= 7
+        return [64, 12, 2, 128, -11, 4096, 1, 1, 1000000000, 256, 2, 32, 8]
+    [96, 24, 2, 128, -11, 4096, 1, 1, 1000000000, 256, 2, 40, 10]
+
+## The price table compress_strong scores with (strong_prices), by offset:
+## match lengths (ps * MAXLEN + l - 2) and from 4 * MAXLEN repeat lengths;
+## distances by length context as compress_opt's dtab, align prices 512 on; eight
+## per state * 4 + ps (four repeat prefixes, match prefix, literal flag, short
+## repeat); slot_of below 8192; plain literals by the previous byte's high nibble h
+## (tree_pre's prefix prices at SP_LIT + h * 512, a byte v's price at 256 + v),
+## each filled on first use after a refresh: SP_STAMP + h holds the refresh that
+## filled it, SP_GEN the current one.
+SP_LEN := 0
+SP_DIST := 2184
+SP_ST := 2712
+SP_SLOT := 3096
+SP_LIT := 11288
+SP_STAMP := 19480
+SP_GEN := 19496
+SP_SIZE := 19497
+## compress_strong's scratch: candidate lengths, their distances - 1 from 280, and
+## the best step from 560 (score, code, length, planned repeat 0 length).
+SC_D := 280
+SC_R := 560
+
+## Every match at `pos` along the chain of at least `minl` bytes that is longer
+## than the ones before it, into cc as (length, distance - 1), nearest first;
+## returns how many. As in find, a candidate is first tested at the byte that
+## would make it longer.
+fn find_all(
+    d List[u8],
+    prev List[u32],
+    head List[u32],
+    pos int,
+    n int,
+    depth int,
+    minl int,
+    mut cc List[int],
+) int
+    limit := MAXLEN.min(n - pos)
+    if pos + MINLEN > n or limit < minl
+        return 0
+    mut best := minl - 1
+    mut nc := 0
+    mut cand := head[hash4(d, pos)].to_int()
+    mut tries := depth
+    mut want := d[pos.wrapping_add(best)]
+    # Wrapping operations: positions and lengths are under 2^31, nc under MAXLEN.
+    while cand > 0 and tries > 0
+        c := cand.wrapping_sub(1)
+        if d[c.wrapping_add(best)] == want
+            l := match_len(d, c, pos, limit)
+            if l > best
+                best = l
+                cc[nc] = l
+                cc[nc.wrapping_add(SC_D)] = pos.wrapping_sub(c).wrapping_sub(1)
+                nc = nc.wrapping_add(1)
+                if l >= limit
+                    break
+                want = d[pos.wrapping_add(best)]
+        cand = prev[c].to_int()
+        tries = tries.wrapping_sub(1)
+    nc
+
+## Fills the price table tb (SP_*) from the coder's probabilities p; pre, hi and
+## tmp are scratch.
+fn strong_prices(
+    p List[int],
+    lits bool,
+    mut tb List[int],
+    mut pre List[int],
+    mut hi List[int],
+    mut tmp List[int],
+)
+    if lits
+        tb[SP_GEN] = tb[SP_GEN] + 1
+    len_prices(p, LEN_MATCH, mut pre, mut hi, mut tmp)
+    mut i := 0
+    while i < 4 * MAXLEN
+        tb[SP_LEN + i] = tmp[i]
+        i += 1
+    len_prices(p, LEN_REP, mut pre, mut hi, mut tmp)
+    i = 0
+    while i < 4 * MAXLEN
+        tb[SP_LEN + 4 * MAXLEN + i] = tmp[i]
+        i += 1
+    # the slot trees into tmp (q * 64 + slot), then dtab as compress_opt builds it
+    mut q := 0
+    while q < 4
+        tree_prices(p, SLOT + q * 64, 6, mut pre, mut tmp, q * 64)
+        q += 1
+    mut vx := 0
+    while vx < 16
+        tb[SP_DIST + 512 + vx] = p_rtree(p, ALIGN, 4, vx)
+        vx += 1
+    mut dx := 0
+    while dx < 64
+        s := slot_of(dx)
+        mut ex := 0
+        if s >= 4
+            nb := s.shr(1) - 1
+            ex = p_rtree(p, SPEC + s * 16, nb, dx - (2 + s.bit_and(1)).shl(nb))
+        ds := dx.max(12)
+        dk := (ds.shr(1) - 5) * 16
+        mut c := 0
+        while c < 4
+            tb[SP_DIST + c * 128 + dx] = tmp[c * 64 + s] + ex
+            tb[SP_DIST + c * 128 + 64 + ds] = tmp[c * 64 + ds] + dk
+            c += 1
+        dx += 1
+    mut st := 0
+    while st < 12
+        mut ps := 0
+        while ps < 4
+            ix := st * 4 + ps
+            o := SP_ST + ix * 8
+            mpre := pb(p, IS_MATCH + ix, 1)
+            rpre := mpre + pb(p, IS_REP + st, 1)
+            tb[o] = rpre + pb(p, IS_G0 + st, 0) + pb(p, IS_LONG + ix, 1)
+            tb[o + 1] = rpre + pb(p, IS_G0 + st, 1) + pb(p, IS_G1 + st, 0)
+            g12 := rpre + pb(p, IS_G0 + st, 1) + pb(p, IS_G1 + st, 1)
+            tb[o + 2] = g12 + pb(p, IS_G2 + st, 0)
+            tb[o + 3] = g12 + pb(p, IS_G2 + st, 1)
+            tb[o + 4] = mpre + pb(p, IS_REP + st, 0)
+            tb[o + 5] = pb(p, IS_MATCH + ix, 0)
+            tb[o + 6] = rpre + pb(p, IS_G0 + st, 0) + pb(p, IS_LONG + ix, 0)
+            ps += 1
+        st += 1
+
+## The price of the byte at `pos` in state st, as a literal or, when cheaper, as a
+## short repeat: price * 2, plus 1 for the short repeat.
+fn strong_lit(p List[int], mut tb List[int], d List[u8], pos int, st int, r0 int) int
+    o := SP_ST + (st * 4 + pos.bit_and(3)) * 8
+    prevb := if pos > 0 then d[pos - 1].to_int() else 0
+    cur := d[pos].to_int()
+    mb := if pos > r0 then d[pos - r0 - 1].to_int() else -1
+    mut lc := 0
+    if st >= 7
+        lc = p_lit(p, prevb, cur, mb, true)
+    else
+        h := prevb.shr(4)
+        if tb[SP_STAMP + h] != tb[SP_GEN]
+            tree_pre(p, LIT + h * 768, 8, mut tb, SP_LIT + h * 512)
+            tb[SP_STAMP + h] = tb[SP_GEN]
+        lc = tb[SP_LIT + h * 512 + 256 + cur]
+    c := tb[o + 5] + lc
+    if mb == cur and tb[o + 6] < c
+        return tb[o + 6] * 2 + 1
+    c * 2
+
+## A literal then repeat 0 after a step of length l at pos with distance - 1 dd,
+## in state st2 after the step: packed as score * 512 + the repeat's length when
+## the score (price, flit for the literal, less rv per byte) is below 0, else 0.
+## The caller has checked the repeat's first byte.
+fn strong_follow(
+    d List[u8],
+    tb List[int],
+    pos int,
+    l int,
+    dd int,
+    n int,
+    st2 int,
+    flit int,
+    rv int,
+) int
+    # Wrapping operations: positions and lengths are under 2^31, prices under 2^20.
+    q := pos.wrapping_add(l).wrapping_add(1)
+    if q.wrapping_add(2) > n
+        return 0
+    src := q.wrapping_sub(dd).wrapping_sub(1)
+    if d[src.wrapping_add(1)] != d[q.wrapping_add(1)]
+        return 0
+    k := match_from(d, src, q, 2, MAXLEN.min(n.wrapping_sub(q)))
+    ps := q.bit_and(3)
+    s := flit
+        .wrapping_add(tb[SP_ST + (after_lit(st2) * 4 + ps) * 8])
+        .wrapping_add(tb[SP_LEN + 4 * MAXLEN + ps * MAXLEN + k - 2])
+        .wrapping_sub(k.wrapping_add(1).wrapping_mul(rv))
+    if s >= 0
+        return 0
+    s.shl(9) + k
+
+## The cheapest step at `pos` in state st: each repeat at its full length and each
+## match find_all returns, scored as price less rv per byte covered, plus a planned
+## literal and repeat 0 after it when flit >= 0 (strong_follow). Writes score, code
+## (as Enc.emit), length and planned repeat length into cc from SC_R, the score INF
+## for none.
+fn strong_step(
+    d List[u8],
+    prev List[u32],
+    head List[u32],
+    reps List[int],
+    pos int,
+    n int,
+    depth int,
+    st int,
+    rv int,
+    flit int,
+    tb List[int],
+    mut cc List[int],
+)
+    limit := MAXLEN.min(n - pos)
+    ps := pos.bit_and(3)
+    o := SP_ST + (st * 4 + ps) * 8
+    mut bs := INF
+    mut bc := 0
+    mut bl := 0
+    mut bf := 0
+    mut rmax := 0
+    # Wrapping operations: positions and lengths are under 2^31, prices under 2^20.
+    if limit >= 2
+        ro := SP_LEN + 4 * MAXLEN + ps * MAXLEN - 2
+        sr := after_rep(st)
+        b0 := d[pos]
+        b1 := d[pos.wrapping_add(1)]
+        mut k := 0
+        while k < 4
+            rk := reps[k]
+            r := pos.wrapping_sub(rk).wrapping_sub(1)
+            if r >= 0 and d[r] == b0 and d[r.wrapping_add(1)] == b1
+                l := match_from(d, r, pos, 2, limit)
+                mut s := tb[o.wrapping_add(k)]
+                    .wrapping_add(tb[ro.wrapping_add(l)])
+                    .wrapping_sub(l.wrapping_mul(rv))
+                q := pos.wrapping_add(l).wrapping_add(1)
+                if flit >= 0
+                    and l < limit
+                    and q < n
+                    and d[q] == d[q.wrapping_sub(rk).wrapping_sub(1)]
+                    s = s.wrapping_add(strong_follow(d, tb, pos, l, rk, n, sr, flit, rv).shr(9))
+                if s < bs
+                    bs = s
+                    bc = k
+                    bl = l
+                if l > rmax
+                    rmax = l
+            k = k.wrapping_add(1)
+    nc := find_all(d, prev, head, pos, n, depth, MINLEN.max(rmax + 1), mut cc)
+    if nc > 0
+        mo := SP_LEN + ps * MAXLEN - 2
+        mp := tb[o + 4]
+        sm := after_match(st)
+        mut ci := 0
+        while ci < nc
+            l := cc[ci]
+            dd := cc[ci.wrapping_add(SC_D)]
+            ctx := SP_DIST + l.wrapping_sub(2).min(3).wrapping_mul(128)
+            mut dp := 0
+            if dd < 64
+                dp = tb[ctx.wrapping_add(dd)]
+            else
+                sl := if dd < 8192 then tb[SP_SLOT + dd] else slot_of(dd)
+                dp = tb[ctx.wrapping_add(64).wrapping_add(sl)].wrapping_add(tb[SP_DIST + 512 + dd.bit_and(15)])
+            mut s := mp
+                .wrapping_add(tb[mo.wrapping_add(l)])
+                .wrapping_add(dp)
+                .wrapping_sub(l.wrapping_mul(rv))
+            q := pos.wrapping_add(l).wrapping_add(1)
+            if flit >= 0 and l < limit and q < n and d[q] == d[q.wrapping_sub(dd).wrapping_sub(1)]
+                s = s.wrapping_add(strong_follow(d, tb, pos, l, dd, n, sm, flit, rv).shr(9))
+            if s < bs
+                bs = s
+                bc = dd.wrapping_add(4)
+                bl = l
+            ci = ci.wrapping_add(1)
+    # the plan of the winner, found again: one more call, not one per candidate
+    if bs < INF and flit >= 0
+        dd := if bc < 4 then reps[bc] else bc - 4
+        q := pos + bl + 1
+        if bl < limit and q < n and d[q] == d[q - dd - 1]
+            sf := if bc < 4 then after_rep(st) else after_match(st)
+            bf = strong_follow(d, tb, pos, bl, dd, n, sf, flit, rv).bit_and(511)
+    cc[SC_R] = bs
+    cc[SC_R + 1] = bc
+    cc[SC_R + 2] = bl
+    cc[SC_R + 3] = bf
+
+## Levels 7 and 8 (strong_knobs). The best step at pos is checked against a
+## literal then the best step at pos + 1, and so on for the lazy steps, by total
+## score from pos. A step's planned literal and repeat 0 are taken next when they
+## still score below the best step found there.
+fn compress_strong(d List[u8], kn List[int]) List[u8]
+    n := d.len()
+    # low-entropy blocks (delta residuals) as in compress: their own depths
+    low := entropy16(d) < 48
+    depth := if low then kn[11] else kn[0]
+    pdepth := if low then kn[12] else kn[1]
+    lazy := kn[2]
+    nice := kn[3]
+    rk := kn[4]
+    rf := kn[5]
+    repnow := kn[6]
+    fol := kn[7]
+    m1 := kn[8]
+    m2 := kn[9]
+    lper := kn[10]
+    mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
+    mut head := [(0).to_u32() for _ in 0..HSIZE]
+    mut prev := [(0).to_u32() for _ in 0..n]
+    mut reps := [0, 0, 0, 0]
+    mut tb := [0 for _ in 0..SP_SIZE]
+    mut tmp := [0 for _ in 0..4 * MAXLEN]
+    mut pre := [0 for _ in 0..512]
+    mut hi := [0 for _ in 0..256]
+    mut cc := [0 for _ in 0..SC_R + 4]
+    mut sv := 0
+    while sv < 8192
+        tb[SP_SLOT + sv] = slot_of(sv)
+        sv += 1
+    mut pos := 0
+    mut nxt := 0
+    mut state := 0
+    mut miss := 0
+    mut nref := 0
+    mut nlit := 0
+    # recent literal price, 1/16 bit * 256
+    mut la := 96 * 256
+    mut plan := 0
+    mut rv := 0
+    mut fl := 0
+    while pos < n
+        if pos >= nref
+            rv = if rk >= 0 then rk else la.shr(8) * -rk / 16
+            fl = if fol == 0 then -1 else la.shr(8)
+            strong_prices(e.p, nlit == 0, mut tb, mut pre, mut hi, mut tmp)
+            nlit = (nlit + 1) % lper
+            nref = pos + rf
+        while nxt < pos
+            ins(mut head, mut prev, d, nxt, n)
+            nxt = nxt.wrapping_add(1)
+        # after a long run of literals, search every 2nd and then every 4th position
+        if miss >= m1 and (miss >= m2 or pos.bit_and(1) == 1) and pos.bit_and(3) != 0
+            mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
+            code := if mb == d[pos].to_int() then -2 else -1
+            state = e.emit(d, pos, state, mut reps, code, 1)
+            if code == -1
+                miss += 1
+            else
+                miss = 0
+            pos += 1
+            plan = 0
+            continue
+        lv := strong_lit(e.p, mut tb, d, pos, state, reps[0])
+        strong_step(d, prev, head, reps, pos, n, depth, state, rv, fl, tb, mut cc)
+        mut sc := cc[SC_R]
+        if plan > 0
+            q := pos + 1
+            ps := q.bit_and(3)
+            pl := plan
+            rp := tb[SP_ST + (after_lit(state) * 4 + ps) * 8]
+                + tb[SP_LEN + 4 * MAXLEN + ps * MAXLEN + pl - 2]
+            psc := lv.shr(1) + rp - (pl + 1) * rv
+            if psc <= sc
+                state = e.emit(d, pos, state, mut reps, -1, 1)
+                state = e.emit(d, q, state, mut reps, 0, pl)
+                pos = q + pl
+                plan = 0
+                miss = 0
+                continue
+            plan = 0
+        if sc >= lv.shr(1) - rv
+            code := if lv.bit_and(1) == 1 then -2 else -1
+            if code == -1
+                la += lv.shr(1) - la.shr(8)
+                miss += 1
+            else
+                miss = 0
+            state = e.emit(d, pos, state, mut reps, code, 1)
+            pos += 1
+            continue
+        mut code := cc[SC_R + 1]
+        mut len := cc[SC_R + 2]
+        mut fk := cc[SC_R + 3]
+        mut start := pos
+        mut acc := lv.shr(1) - rv
+        mut p := pos
+        mut st2 := after_lit(state)
+        mut step := 0
+        # a lazy step never passes the end of the best step: the chain holds only
+        # positions before the next search
+        while step < lazy and len < nice and p + 1 < start + len and (repnow == 0 or code >= 4)
+            p += 1
+            step += 1
+            while nxt < p
+                ins(mut head, mut prev, d, nxt, n)
+                nxt = nxt.wrapping_add(1)
+            strong_step(d, prev, head, reps, p, n, pdepth, st2, rv, fl, tb, mut cc)
+            if cc[SC_R] < INF and acc + cc[SC_R] < sc
+                sc = acc + cc[SC_R]
+                code = cc[SC_R + 1]
+                len = cc[SC_R + 2]
+                fk = cc[SC_R + 3]
+                start = p
+                step = 0
+            acc += strong_lit(e.p, mut tb, d, p, st2, reps[0]).shr(1) - rv
+            st2 = after_lit(st2)
+        while pos < start
+            mb := if pos > reps[0] then d[pos - reps[0] - 1].to_int() else -1
+            mut c := -1
+            if mb == d[pos].to_int() and strong_lit(
+                e.p,
+                mut tb,
+                d,
+                pos,
+                state,
+                reps[0],
+            ).bit_and(1) == 1
+                c = -2
+            state = e.emit(d, pos, state, mut reps, c, 1)
+            pos += 1
+        state = e.emit(d, pos, state, mut reps, code, len)
+        pos += len
+        plan = fk
         miss = 0
     for _ in 0..5
         e.shift_low()
@@ -1819,7 +2253,7 @@ pub fn decompress(src List[u8], n int) List[u8]
     mut d := List[u8]()
     for i in 0..3000
         d.push((97 + (i * i).bit_xor(i / 7) % 5).to_u8())
-    for level in [1, 3, 5, 6, 9]
+    for level in [1, 3, 5, 6, 7, 8, 9]
         c := compress(d, level)
         assert(c.len() < d.len())
         assert_eq(decompress(c, d.len()), d)
@@ -1828,6 +2262,7 @@ pub fn decompress(src List[u8], n int) List[u8]
     for n in 0..9
         d := [(7).to_u8() for _ in 0..n]
         assert_eq(decompress(compress(d, 5), n), d)
+        assert_eq(decompress(compress(d, 7), n), d)
         assert_eq(decompress(compress(d, 9), n), d)
 
 @test fn roundtrips_repeat_distances()
@@ -1841,7 +2276,7 @@ pub fn decompress(src List[u8], n int) List[u8]
         d.extend(words[(i * 7 + i / 3) % 3])
         d.push((32 + i % 2).to_u8())
         d.push(((i * 31) % 256).to_u8())
-    for level in [1, 5, 9]
+    for level in [1, 5, 7, 8, 9]
         assert_eq(decompress(compress(d, level), d.len()), d)
 
 ## Level 9 across several windows, with matches past NICE that end a window.
@@ -1955,3 +2390,19 @@ pub fn decompress(src List[u8], n int) List[u8]
             if k % 7 == 0
                 g[k] = (255 - g[k].to_int()).to_u8()
         _ := decompress(g, d.len())
+
+## Fixed-width records with a changed field each: levels 7 and 8 plan a literal then
+## repeat 0 after a match; the planned steps must code what they cover.
+@test fn strong_levels_roundtrip_records()
+    mut d := List[u8]()
+    for i in 0..4000
+        d.extend("id=".to_bytes().to_list())
+        d.push((48 + i % 10).to_u8())
+        d.push((48 + (i / 10) % 10).to_u8())
+        d.extend(" name=item status=ok size=".to_bytes().to_list())
+        d.push((48 + (i * 7) % 10).to_u8())
+        d.push((10).to_u8())
+    for level in [7, 8]
+        c := compress(d, level)
+        assert(c.len() < compress(d, 6).len() + 64)
+        assert_eq(decompress(c, d.len()), d)
