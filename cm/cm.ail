@@ -196,7 +196,7 @@ fn apm_init(nctx int) List[u32]
 ##     O0 160 (256)   NEX 416 (350)   SM 768 (8 x 175 maps)   DT 2176 (1024)
 ##     STR 3200 (4096 stretch)   WA 7296 (19 x 256)   WB 12160 (19 x 1024)
 ##     WD 31616 (19 x 1024)   WF 51072 (32 x 3 final weights)
-##     SQT 51168 (squash of -2047..2047)
+##     SQT 51168 (squash of -2047..2047)   LEAN 55263 (4096: (p - 2048) / 4)
 ##
 ## Beside it: `t` the history slots, `a1`/`a2` the SSE curves, `mtab` the match
 ## table and `buf` the bytes so far.
@@ -216,7 +216,8 @@ WB := 12160
 WD := 31616
 WF := 51072
 SQT := 51168
-MSIZE := 55263
+LEAN := 55263
+MSIZE := 59359
 
 fn start_weight(k int) int
     if k % NIN < 1 + NORD or k % NIN >= 1 + 2 * NORD then 16000 else 4000
@@ -248,6 +249,8 @@ fn new_m(n int, exe int) List[int]
         m[STR + i] = sq[i]
     for i in 0..4095
         m[SQT + i] = squash(i - 2047)
+    for i in 0..4096
+        m[LEAN + i] = (i - 2048) / 4
     for i in 0..NIN * 256
         m[WA + i] = start_weight(i)
     for i in 0..NIN * 1024
@@ -344,7 +347,7 @@ fn predict(mut m List[int], t List[u8], a1 List[u32], a2 List[u32], buf List[u8]
         s := t[m[BKT + i].wrapping_add(nib)].to_int().bit_and(255)
         p := m[SM + i * NSTATES + s].shr(19)
         m[ST + 1 + i] = m[STR + p]
-        m[ST + 11 + i] = if s == 0 then 0 else (p - 2048) / 4
+        m[ST + 11 + i] = if s == 0 then 0 else m[LEAN + p]
     mut mb := 0
     mut mctx := -1
     m[ST + 9] = 0
@@ -432,21 +435,8 @@ fn learn(
     y int,
 )
     c0 := m[0]
-    c4 := m[1]
     bitpos := m[5]
     nib := m[17]
-    sela := q.sela
-    selb := q.selb
-    seld := q.seld
-    dota := q.dota
-    dotb := q.dotb
-    dotd := q.dotd
-    wfi := q.wfi
-    pmix := q.pmix
-    j1 := q.j1
-    j2 := q.j2
-    w := q.w
-    mctx := q.mctx
     # Learning.
     # A step is (input * error + 32768) / 65536 with inputs within +-2047 and
     # errors within +-2^17, so a weight moves under 2^12 a bit and stays below
@@ -454,26 +444,26 @@ fn learn(
     # 2^61, so the wrapping operations here and in the prediction never wrap.
     # An error within +-SKIP counts as 0, which moves no weight (32768 / 65536
     # is 0); when all three are, the update loop is skipped.
-    mix_learn(mut m, sela, selb, seld, y, dota, dotb, dotd)
+    mix_learn(mut m, q.sela, q.selb, q.seld, y, q.dota, q.dotb, q.dotd)
     # The bounds of the prediction above hold here too (|error| < 2^14).
-    ef := y.shl(12).wrapping_sub(pmix).wrapping_mul(FINLR)
-    m[wfi] = m[wfi].wrapping_add(dota.wrapping_mul(ef).wrapping_add(32768) / 65536)
-    m[wfi + 1] = m[wfi + 1].wrapping_add(dotb.wrapping_mul(ef).wrapping_add(32768) / 65536)
-    m[wfi + 2] = m[wfi + 2].wrapping_add(dotd.wrapping_mul(ef).wrapping_add(32768) / 65536)
-    near := if w < 64 then 0 else 1
+    ef := y.shl(12).wrapping_sub(q.pmix).wrapping_mul(FINLR)
+    m[q.wfi] = m[q.wfi].wrapping_add(q.dota.wrapping_mul(ef).wrapping_add(32768) / 65536)
+    m[q.wfi + 1] = m[q.wfi + 1].wrapping_add(q.dotb.wrapping_mul(ef).wrapping_add(32768) / 65536)
+    m[q.wfi + 2] = m[q.wfi + 2].wrapping_add(q.dotd.wrapping_mul(ef).wrapping_add(32768) / 65536)
+    near := if q.w < 64 then 0 else 1
     g := y.wrapping_mul(65662)
-    k1 := j1.wrapping_add(near)
+    k1 := q.j1.wrapping_add(near)
     v1 := a1[k1].to_int()
     a1[k1] = v1.wrapping_add(g.wrapping_sub(v1) / SSERATE).bit_and(4294967295).to_u32()
-    k2 := j2.wrapping_add(near)
+    k2 := q.j2.wrapping_add(near)
     v2 := a2[k2].to_int()
     a2[k2] = v2.wrapping_add(g.wrapping_sub(v2) / SSERATE).bit_and(4294967295).to_u32()
     e0 := m[O0 + c0]
     m[O0 + c0] = adapt(e0, y, LIMIT, m[DT + e0.bit_and(1023)])
     learn_slots(mut m, mut t, y, nib)
-    if mctx >= 0
-        em := m[MSM + mctx]
-        m[MSM + mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
+    if q.mctx >= 0
+        em := m[MSM + q.mctx]
+        m[MSM + q.mctx] = adapt(em, y, 1023, m[DT + em.bit_and(1023)])
     # The next bit's slot in each bucket: the nibble so far, with a leading 1. A
     # new nibble (bit 0 or 4) hashes new buckets first (set_idx).
     c1 := c0.shl(1).wrapping_add(y)
@@ -504,24 +494,57 @@ fn mix_learn(mut m List[int], sela int, selb int, seld int, y int, dota int, dot
         eb = 0
     if ed <= SKIP and ed >= -SKIP
         ed = 0
-    if ea != 0 or eb != 0 or ed != 0
+    # Most bits move all three rows or none; a row whose error is 0 is left out.
+    if ea != 0 and eb != 0 and ed != 0
         for k in 0..NIN
             x := m[ST + k]
             m[sela + k] = m[sela + k].wrapping_add(x.wrapping_mul(ea).wrapping_add(32768) / 65536)
             m[selb + k] = m[selb + k].wrapping_add(x.wrapping_mul(eb).wrapping_add(32768) / 65536)
             m[seld + k] = m[seld + k].wrapping_add(x.wrapping_mul(ed).wrapping_add(32768) / 65536)
+    else
+        if ea != 0
+            mix_row(mut m, sela, ea)
+        if eb != 0
+            mix_row(mut m, selb, eb)
+        if ed != 0
+            mix_row(mut m, seld, ed)
+
+## One mixer row's update with error `e` (see mix_learn).
+fn mix_row(mut m List[int], sel int, e int)
+    for k in 0..NIN
+        m[sel + k] = m[sel + k].wrapping_add(m[ST + k].wrapping_mul(e).wrapping_add(32768) / 65536)
 
 ## Each history's slot learns the bit: its map entry adapts and its state steps.
 ## The slot is read again (code_bit's read loop left it as it was). A call, not
 ## inlined: on its own the loop keeps its values in registers.
 fn learn_slots(mut m List[int], mut t List[u8], y int, nib int)
-    for i in 0..NORD
-        ti := m[BKT + i].wrapping_add(nib)
-        s := t[ti].to_int().bit_and(255)
-        j := SM + i * NSTATES + s
-        es := m[j]
-        m[j] = adapt(es, y, LIMIT, m[DT + es.bit_and(1023)])
-        t[ti] = m[NEX + s * 2 + y].bit_and(255).to_u8()
+    # adapt with the bit known: for y = 1 the step (2^21 - p) * rate is not
+    # negative and for y = 0 it is -(p * rate), so the division rounding to 0
+    # is a shift of the magnitude (p < 2^21 and rate < 2^16: no wrapping).
+    if y == 1
+        for i in 0..NORD
+            ti := m[BKT + i].wrapping_add(nib)
+            s := t[ti].to_int().bit_and(255)
+            j := SM + i * NSTATES + s
+            es := m[j]
+            n := es.bit_and(1023)
+            p := es.shr(10)
+            p2 := p.wrapping_add((2097152 - p).wrapping_mul(m[DT + n]).shr(16))
+            n2 := if n < LIMIT then n.wrapping_add(1) else n
+            m[j] = p2.shl(10).wrapping_add(n2)
+            t[ti] = m[NEX + 1 + s * 2].bit_and(255).to_u8()
+    else
+        for i in 0..NORD
+            ti := m[BKT + i].wrapping_add(nib)
+            s := t[ti].to_int().bit_and(255)
+            j := SM + i * NSTATES + s
+            es := m[j]
+            n := es.bit_and(1023)
+            p := es.shr(10)
+            p2 := p.wrapping_sub(p.wrapping_mul(m[DT + n]).shr(16))
+            n2 := if n < LIMIT then n.wrapping_add(1) else n
+            m[j] = p2.shl(10).wrapping_add(n2)
+            t[ti] = m[NEX + s * 2].bit_and(255).to_u8()
 
 fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
     buf.push(b.to_u8())
