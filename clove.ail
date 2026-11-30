@@ -598,11 +598,40 @@ fn opt_floor_plan(blk List[u8], hint int, engine int) List[int]
     p3 := plan(blk, 3, hint)
     trial(blk, p3, 3)
 
+## Per mille: the first stage of the floor's check (floor_gate) rules a block out when
+## opt codes the small sample (small_sample) at this share of cm's or more. On c16 and
+## Silesia every block where opt wins passes it, so the floor's bytes are those of the
+## one-stage check.
+FLOOR_STAGE1_PM := 1100
+
+## The first 8 KB of slices 0, 2, 4 and 6 of pick.sample's eight 16 KB slices: a
+## quarter of the sample, so the check's first stage costs about 1% of cm's time on a
+## 4 MB block (half the slices at 16 KB cost 2%); `d` is longer than eight slices.
+fn small_sample(d List[u8]) List[u8]
+    n := d.len()
+    mut out := List[u8]()
+    for s in 0..4
+        lo := (n - 16384) * (2 * s) / 7
+        out.extend(d[lo..lo + 8192])
+    out
+
+## True when opt may code the block smaller than cm. `cd` is the block through cm's plan
+## (cm models it with `kind`), `ld` through opt's. First stage: the small samples
+## (small_sample); a clear cm win (opt at FLOOR_STAGE1_PM or more) ends the check. Second:
+## opt's size on the whole sample (pick.sample) of `ld` must be under FLOOR_PM per mille
+## of cm's on that of `cd`. The first stage costs about 1% of cm's time on a 4 MB block,
+## the second about 4%, paid only by blocks that pass the first.
+fn floor_gate(cd List[u8], kind int, ld List[u8], odepth int, oskip int, mut scr lz.OptScratch) bool
+    c4 := cm.compress(small_sample(cd), kind).len()
+    l4 := lz.compress_tuned_in(small_sample(ld), odepth, oskip, mut scr).len()
+    if l4 * 1000 >= c4 * FLOOR_STAGE1_PM
+        return false
+    cs := cm.compress(pick.sample(cd), kind).len()
+    ls := lz.compress_tuned_in(pick.sample(ld), odepth, oskip, mut scr).len()
+    ls * 1000 < cs * FLOOR_PM
+
 ## The block coded the opt way by `oplan` (with its plan in front when it filters), or
-## empty when the sample says cm wins: opt's size on the sample (pick.sample) of the
-## block through `oplan` must be under FLOOR_PM per mille of cm's on the sample of the
-## block through cm's plan `pl`. The two samples cost about 3% of cm's time on a 4 MB
-## block. No copy of `blk` is made when a plan has no filter.
+## empty when floor_gate says cm wins. No copy of `blk` is made when a plan has no filter.
 fn floor_code(
     blk List[u8],
     pl List[int],
@@ -611,19 +640,24 @@ fn floor_code(
     oskip int,
     mut scr lz.OptScratch,
 ) List[u8]
-    mut cs := 0
-    if has_filter(pl)
-        cs = cm.compress(pick.sample(apply(blk, pl, true)), cm_kind(pl)).len()
-    else
-        cs = cm.compress(pick.sample(blk), 0).len()
+    k := cm_kind(pl)
+    fc := has_filter(pl)
     if not has_filter(oplan)
-        ls := lz.compress_tuned_in(pick.sample(blk), odepth, oskip, mut scr).len()
-        if ls * 1000 >= cs * FLOOR_PM
+        mut g := false
+        if fc
+            g = floor_gate(apply(blk, pl, true), k, blk, odepth, oskip, mut scr)
+        else
+            g = floor_gate(blk, 0, blk, odepth, oskip, mut scr)
+        if not g
             return []
         return lz.compress_tuned_in(blk, odepth, oskip, mut scr)
     ld := apply(blk, oplan, true)
-    ls := lz.compress_tuned_in(pick.sample(ld), odepth, oskip, mut scr).len()
-    if ls * 1000 >= cs * FLOOR_PM
+    mut g := false
+    if fc
+        g = floor_gate(apply(blk, pl, true), k, ld, odepth, oskip, mut scr)
+    else
+        g = floor_gate(blk, 0, ld, odepth, oskip, mut scr)
+    if not g
         return []
     with_plan(oplan, lz.compress_tuned_in(ld, odepth, oskip, mut scr))
 
