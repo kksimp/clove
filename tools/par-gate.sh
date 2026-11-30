@@ -6,6 +6,7 @@
 # and 16 MB of ELF files, made once in /tmp/clove-par-corpus), MODES (default fast,opt,max),
 # THREADS (default 1,2,4), BLOCKS (block sizes in KB for -b, default the mode's own),
 # SIZE_MB (default 16, for the made corpus).
+# A last row per file checks -m fast -b 64 across the thread counts against each other.
 # Prints a table, then `PAR GREEN` or `PAR RED (N)` as the last line.
 set -u
 cd "$(git rev-parse --show-toplevel)"
@@ -82,6 +83,20 @@ for f in sorted(x for x in os.listdir(".") if not x.startswith(".")):
                 if not (same and ok):
                     fails += 1
                 print(f"| {f} | {m} | {bk} | {th} | {verdict} | {t:.2f} | {c:.1f} | {mb} | {t2:.2f} | {c2:.1f} | {mb2} |", flush=True)
+# The archive, search index included, must not depend on the thread count: small blocks
+# make many batches, and a batch's length follows the thread count.
+for f in sorted(x for x in os.listdir(".") if not x.startswith(".")):
+    got = set()
+    for th in threads.split(","):
+        a = f"{tmp}/t.clove"
+        if os.path.exists(a):
+            os.remove(a)
+        rc, *_ = run([f"{tmp}/new", "a", "-m", "fast", "-b", "64", a, f], th)
+        got.add(sha(a) if rc == 0 else "failed " + th)
+    same = len(got) == 1 and not any(g.startswith("failed") for g in got)
+    if not same:
+        fails += 1
+    print(f"| {f} | fast | 64 | {threads} against each other | {'yes' if same else 'NO'} | | | | | | |", flush=True)
 print("PAR GREEN" if fails == 0 else f"PAR RED ({fails})")
 sys.exit(1 if fails else 0)
 EOF

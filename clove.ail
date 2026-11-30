@@ -30,21 +30,24 @@ use std.hash
 
 MAGIC := b"CLV7"
 
-## Blocks per `par for` when packing `bsize`-byte blocks: about BATCH_BYTES of input,
-## clamped to one to four blocks per pool thread (four even out the chunks, conc.par.17)
-## and at least two: a written `par for` whose body calls a function goes to the pool
-## from two iterations (conc.par.14). Each block in flight holds its engine's scratch
-## (about 45 MB for a 4 MB opt block), so large blocks get fewer; the bytes do not change.
-## Decoding: `decode_batch`.
-fn batch_blocks(bsize int) int
+## Blocks per add batch (what `pack` gets at once) of `bsize`-byte blocks: about
+## BATCH_BYTES of input, one to four blocks per pool thread, at least two. Inside a batch
+## each thread takes the next block when it is done (see `pack`), so only the batch's end
+## waits on its slowest block; a batch holds its input, and each thread one block's
+## engine scratch. The bytes do not depend on the batch. Decoding: `decode_batch`.
+fn batch_blocks(bsize int, engine int) int
     t := task.threads()
-    (BATCH_BYTES / bsize.max(1)).max(t).min(4 * t).max(2)
+    bb := if engine == 3 then BATCH_OPT else BATCH_BYTES
+    (bb / bsize.max(1)).max(t).min(4 * t).max(2)
 
-## Input bytes per add batch (see `batch_blocks`): at 4 threads 16 blocks of 1 MB, 8 of
-## 4 MB. Measured on 84 MB of ELF, logs and text, opt -b 4096 at 4 threads: 16 MB (4
-## blocks, one per thread) waits on the slowest block of each batch (+10% wall); 32 MB
-## matches the old wall at about 760 MB peak; 64 MB is no faster and peaks near 1 GB.
+## Input bytes per add batch: at 4 threads 16 blocks of 1 MB, 8 of 4 MB.
 BATCH_BYTES := 33554432
+## opt's batch: each thread allocates its opt scratch once per batch (`pack`), so a longer
+## batch makes less garbage. On 84 MB of ELF, logs and text, opt -b 4096 at 4 threads: 32 MB
+## peaks 800-850 MB, 64 MB 780-805 MB (and 1 in 3 runs at 32 MB no longer reach 1 GB),
+## 128 MB about 780 MB with more input held. max gains nothing from it (its cm scratch is
+## per block) and peaks 10% higher at 64 MB.
+BATCH_OPT := 67108864
 
 BLOCK_FAST := 1048576
 ## Max mode's default trade (`--trade PCT`, pick.ail): a block is coded with fast when cm
@@ -135,6 +138,10 @@ struct Packed
     crcs List[int]
     engines List[int]
     index List[int]
+    ## The rebuilt entry of the block before the batch (empty when none was asked for),
+    ## and the length of the last block's entry inside `index`.
+    fix List[int]
+    last_ent int
 
 fn to_ints(b bytes) List[int]
     mut out := List[int]()
@@ -178,25 +185,35 @@ fn raw_len(size int, bsize int, i int) int
 ## `engine` is 1 (max: cm), 2 (lz level 5), 3 (opt: lz level 9, coded as lz) or 4 (fast).
 ## `kinds[i]` is the executable filter of the file at block i's first byte, a hint beside
 ## the one chosen from the block's content (exe.choose).
-## `depth` is the engine's search depth (the level's, see `ladder`), 0 for the
-## engine's default: fast 8, opt 32.
-## The opt engine's search depths: CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP override them
-## (skip defaults to 8), for benchmarks only.
+## `depth` is the engine's own setting from the level (see `ladder`): fast's parse level,
+## lz's level or opt's search depth; 0 is the engine's default (fast 3, lz 5, opt 32).
+## For benchmarks only: CLOVE_LEVEL overrides it, and CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP
+## override opt's depths (skip defaults to a quarter of the depth).
 fn opt_depths(depth int)(int, int)
     dflt := if depth > 0 then depth else 32
     d := (env.get("CLOVE_OPT_DEPTH") else "{dflt}").to_int() else dflt
-    skip := (env.get("CLOVE_OPT_SKIP") else "8").to_int() else 8
+    sdflt := (d / 4).max(1)
+    skip := (env.get("CLOVE_OPT_SKIP") else "{sdflt}").to_int() else sdflt
     (d, skip)
 
 ## One block through the engine; `kind` is its executable filter (cm models machine code).
-fn code(src List[u8], engine int, kind int, fdepth int, odepth int, oskip int) List[u8]
+## `scr`: the opt engine's match-finder tables, reused across the blocks of one thread.
+fn code(
+    src List[u8],
+    engine int,
+    kind int,
+    fdepth int,
+    odepth int,
+    oskip int,
+    mut scr lz.OptScratch,
+) List[u8]
     if engine == 1
         return cm.compress(src, kind)
     if engine == 4
-        return fast.compress(src, fdepth)
+        return fast.compress_level(src, fdepth)
     if engine == 3
-        return lz.compress_tuned(src, odepth, oskip)
-    lz.compress(src, 5)
+        return lz.compress_tuned_in(src, odepth, oskip, mut scr)
+    lz.compress(src, fdepth)
 
 ## Percent of the unfiltered size the delta-filtered sample must code under in the trial
 ## for an lz engine to take the stride. Calibrated on the bench corpus: image blocks trial
@@ -489,6 +506,7 @@ fn code_block(
     fdepth int,
     odepth int,
     oskip int,
+    mut scr lz.OptScratch,
 ) Coded
     n := blk.len()
     small := n < SMALL_BLOCK
@@ -510,9 +528,10 @@ fn code_block(
                 odepth,
                 oskip,
                 mut used,
+                mut scr,
             ))
         else
-            w = code_list(blk, engine, 0, trade, small, fdepth, odepth, oskip, mut used)
+            w = code_list(blk, engine, 0, trade, small, fdepth, odepth, oskip, mut used, mut scr)
         if w.len() < n
             blen = w.len()
             best = Coded(payload: bytes.from_list(w), eng: codec_of(used) + (if f then 48 else 0))
@@ -554,7 +573,8 @@ fn code_src(
     oskip int,
 ) Coded
     mut used := engine
-    c := code_list(src, engine, kind, trade, small, fdepth, odepth, oskip, mut used)
+    mut scr := lz.opt_scratch()
+    c := code_list(src, engine, kind, trade, small, fdepth, odepth, oskip, mut used, mut scr)
     Coded(payload: bytes.from_list(c), eng: codec_of(used))
 
 ## `code_src` as a list, with the engine used in `used`.
@@ -568,11 +588,12 @@ fn code_list(
     odepth int,
     oskip int,
     mut used int,
+    mut scr lz.OptScratch,
 ) List[u8]
     if small
         mut c := fast.compress(src, 8)
         used = 4
-        l := lz.compress_tuned(src, odepth, oskip)
+        l := lz.compress_tuned_in(src, odepth, oskip, mut scr)
         if l.len() < c.len()
             c = l
             used = 3
@@ -584,24 +605,38 @@ fn code_list(
     if engine == 1
         return pick.code(src, kind, trade, mut used)
     used = engine
-    code(src, engine, kind, fdepth, odepth, oskip)
+    code(src, engine, kind, fdepth, odepth, oskip, mut scr)
 
-fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]) Packed
+fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int], prev bytes) Packed
     nb := nblocks(data.len(), bsize)
-    od := opt_depths(depth)
-    fdepth := if depth > 0 then depth else 8
+    # `prev` is the block before `data` (empty when there is none or it is not wanted): its
+    # search entry is built again here, now that the two bytes after it are known, so a
+    # block's filter holds the trigrams that cross into the next block whatever the batch
+    # length (which follows the thread count). One entry per batch, built before the lanes start.
+    joined := if prev.len() > 0 then prev + data[0..data.len().min(2)] else b""
+    plen := prev.len()
+    lvl := (env.get("CLOVE_LEVEL") else "{depth}").to_int() else depth
+    od := opt_depths(lvl)
+    fdepth := if lvl > 0 then lvl else if engine == 2 then 5 else 3
     # Locals, not `od.0` in the loop: a field access there makes `par for` run in order (conc.par.13).
     odepth := od.0
     oskip := od.1
     mut parts := [b"" for _ in 0..nb]
     mut crcs := [0 for _ in 0..nb]
     mut engs := [0 for _ in 0..nb]
-    mut ents := [List[int]() for _ in 0..nb]
-    bt := batch_blocks(bsize)
-    mut first := 0
-    while first < nb
-        last := (first + bt).min(nb)
-        par for i in first..last
+    mut ents := [List[int]() for _ in 0..nb + 1]
+    # One lane per pool thread; each takes the next block until none is left, so a slow
+    # block holds up no other lane, and keeps one set of opt match-finder tables for all
+    # its blocks (`lz.OptScratch`, zeroed per block). A block's bytes do not depend on
+    # which lane codes it.
+    lanes := task.threads().min(nb).max(1)
+    next := Atomic(0)
+    if plen > 0
+        ents[nb] = search.entry(joined, 0, plen)
+    par for _ in 0..lanes
+        mut scr := lz.opt_scratch()
+        mut i := next.add(1)
+        while i < nb
             s := i * bsize
             e := (s + bsize).min(data.len())
             blk := [data[k] for k in s..e]
@@ -619,10 +654,10 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
             alt := cr[1]
             # The block is stored as a slice of `data` unless coding shrinks it; no copy of
             # it is held through the engine call.
-            r := code_block(blk, pl, alt, engine, trade, fdepth, odepth, oskip)
+            r := code_block(blk, pl, alt, engine, trade, fdepth, odepth, oskip, mut scr)
             engs[i] = r.eng
             parts[i] = if r.eng == 0 then data[s..e] else r.payload
-        first = last
+            i = next.add(1)
     clens := [q.len() for q in parts]
     # Bit 7: the block holds a NUL byte (its search entry's text flag is 0), so an
     # archive with no trailer still knows text from binary.
@@ -632,9 +667,17 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
         for i in 0..nb
     ]
     mut index := List[int]()
-    for e in ents
-        index.extend(e)
-    Packed(parts: parts, clens: clens, crcs: crcs, engines: engines, index: index)
+    for i in 0..nb
+        index.extend(ents[i])
+    Packed(
+        parts: parts,
+        clens: clens,
+        crcs: crcs,
+        engines: engines,
+        index: index,
+        fix: ents[nb],
+        last_ent: if nb > 0 then ents[nb - 1].len() else 0,
+    )
 
 ## Decodes blocks `first..last` (positions in the arrays) on all cores; `data` holds
 ## the archive bytes from archive offset `base`. The result has one entry per block of
@@ -1348,10 +1391,14 @@ struct Writer
     crcs List[int]
     engines List[int]
     index List[int]
+    ## The last packed block when the stream may go on, and the length of its entry in
+    ## `index`: the next `pack_out` rebuilds that entry (see `pack`).
+    tail bytes
+    tail_ent int
 
 ## Bytes in one batch: `add` packs when `buf` reaches it.
 fn Writer.batch(self) int
-    batch_blocks(self.bsize) * self.bsize
+    batch_blocks(self.bsize, self.engine) * self.bsize
 
 ## How many bytes the next piece may hold: up to the end of the current batch, so a
 ## batch never needs slicing out of `buf`.
@@ -1362,9 +1409,20 @@ fn Writer.room(self) int
 ## appends the packed blocks to the temporary file one by one.
 fn Writer.pack_out(mut self, data bytes) ! fs.IoError
     nb := nblocks(data.len(), self.bsize)
-    p := pack(data, self.bsize, self.engine, self.trade, self.depth, self.kinds[0..nb])
+    p := pack(data, self.bsize, self.engine, self.trade, self.depth, self.kinds[0..nb], self.tail)
     for q in p.parts
         fs.append_bytes(self.tmp, q)?
+    if p.fix.len() > 0
+        # The entry of the block before this batch, rebuilt with the bytes after it.
+        self.index = self.index[0..self.index.len() - self.tail_ent]
+        self.index.extend(p.fix)
+    self.tail_ent = p.last_ent
+    # Keep a copy of the last block when more may follow it, so the batch is not held.
+    ts := (nb - 1) * self.bsize
+    self.tail = if data.len() % self.bsize == 0 then bytes.from_list([
+        data[k]
+        for k in ts..data.len()
+    ]) else b""
     self.clens.extend(p.clens)
     self.crcs.extend(p.crcs)
     self.engines.extend(p.engines)
@@ -1679,6 +1737,8 @@ fn cmd_add(
         crcs: [],
         engines: [],
         index: [],
+        tail: b"",
+        tail_ent: 0,
     )
     # The read plan: files that fit one block are read ahead, a load (at most one batch
     # of bytes, no bigger file inside) at a time; load k + 1 is read by tasks on all
@@ -1765,7 +1825,7 @@ fn cmd_add(
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
     # Copy the packed blocks after the header a batch at a time, so memory does not grow
     # with the archive.
-    step := batch_blocks(bsize) * bsize
+    step := batch_blocks(bsize, engine) * bsize
     tsize := fs.metadata(tmp)?.size
     mut at := 0
     while at < tsize
@@ -3254,7 +3314,7 @@ fn cmd_bench(path str, bsize int, engine int, trade int, depth int) ! CloveError
     nb := nblocks(data.len(), bsize)
     kind := exe.detect(data)
     t0 := time.now_ms()
-    p := pack(data, bsize, engine, trade, depth, [kind for _ in 0..nb])
+    p := pack(data, bsize, engine, trade, depth, [kind for _ in 0..nb], b"")
     mut all := List[u8]()
     for q in p.parts
         all.extend(byte_list(q))
@@ -3304,21 +3364,23 @@ struct Opts
 fn block_of(engine int) int
     if engine == 1 or engine == 3 then BLOCK_MAX else BLOCK_FAST
 
-## Level -1..-9 as (engine, block, depth); depth 0 is the engine's default. On the
-## bench corpus each level is no bigger than the one below it and no faster.
+## Level -1..-9 as (engine, block, level); the third value is the engine's own setting:
+## fast's parse level (1 to 3), lz's level (1 to 6), opt's search depth (its skip is a
+## quarter of it); 0 is the engine's default (fast 3, lz 5, opt 32). On the bench corpus
+## each level is smaller than the one below it and costs more CPU (-9 costs what -8 does).
 fn ladder(lvl int)(int, int, int)
     if lvl <= 1
-        return (4, BLOCK_FAST, 4)
+        return (4, BLOCK_FAST, 1)
     if lvl == 2
-        return (4, BLOCK_FAST, 8)
+        return (4, BLOCK_FAST, 2)
     if lvl == 3
-        return (4, BLOCK_FAST, 16)
+        return (4, BLOCK_FAST, 3)
     if lvl == 4
-        return (2, BLOCK_FAST, 0)
+        return (2, BLOCK_MAX, 4)
     if lvl == 5
-        return (3, BLOCK_FAST, 8)
+        return (3, BLOCK_MAX, 4)
     if lvl == 6
-        return (3, BLOCK_MAX, 16)
+        return (3, BLOCK_MAX, 32)
     if lvl == 7
         return (3, BLOCK_BIG, 32)
     if lvl == 8
@@ -3542,6 +3604,24 @@ fn same_file(a str, b str) bool ! fs.IoError
     for f in a.files
         assert(not f.name.ends_with(".bin"))
     assert(a.files.len() >= 3)
+
+## A match that starts in a block's last two bytes is found from that block's filter,
+## also when the block ends an add batch (the batch length follows the thread count).
+@needs(fs) @test fn matches_across_every_block_boundary_are_indexed()
+    root := "{TEST_DIR}/cross"
+    fs.make_dir("{root}/in")?
+    mut xs := List[u8]()
+    for i in 0..300000
+        at := i % 4096
+        v := if at == 4094 then 81 else if at == 4095 then 90 else if at == 0
+            and i > 0 then 88 else if i % 9 == 8 then 10 else 97 + i % 9 % 7
+        xs.push(v.to_u8())
+    fs.write_bytes("{root}/in/a.txt", bytes.from_list(xs))?
+    arc := "{root}/t.clove"
+    cmd_add(arc, ["{root}/in"], 4096, 4, TRADE, 0, [], SAY_QUIET)?
+    r := run_grep(arc, "QZX", false, false, 1000, "")?
+    assert(r.indexed)
+    assert_eq(r.hits.len(), 73)
 
 ## Small files share blocks; grep still names the file and numbers lines from its start.
 @needs(fs) @test fn solid_blocks_keep_files_and_line_numbers_apart()
