@@ -178,14 +178,15 @@ fn raw_len(size int, bsize int, i int) int
 ## `engine` is 1 (max: cm), 2 (lz level 5), 3 (opt: lz level 9, coded as lz) or 4 (fast).
 ## `kinds[i]` is the executable filter of the file at block i's first byte, a hint beside
 ## the one chosen from the block's content (exe.choose).
-## `depth` is the engine's search depth (the level's, see `ladder`), 0 for the
-## engine's default: fast 8, opt 32.
-## The opt engine's search depths: CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP override them
-## (skip defaults to 8), for benchmarks only.
+## `depth` is the engine's own setting from the level (see `ladder`): fast's parse level,
+## lz's level or opt's search depth; 0 is the engine's default (fast 3, lz 5, opt 32).
+## For benchmarks only: CLOVE_LEVEL overrides it, and CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP
+## override opt's depths (skip defaults to a quarter of the depth).
 fn opt_depths(depth int)(int, int)
     dflt := if depth > 0 then depth else 32
     d := (env.get("CLOVE_OPT_DEPTH") else "{dflt}").to_int() else dflt
-    skip := (env.get("CLOVE_OPT_SKIP") else "8").to_int() else 8
+    sdflt := (d / 4).max(1)
+    skip := (env.get("CLOVE_OPT_SKIP") else "{sdflt}").to_int() else sdflt
     (d, skip)
 
 ## One block through the engine; `kind` is its executable filter (cm models machine code).
@@ -193,10 +194,10 @@ fn code(src List[u8], engine int, kind int, fdepth int, odepth int, oskip int) L
     if engine == 1
         return cm.compress(src, kind)
     if engine == 4
-        return fast.compress(src, fdepth)
+        return fast.compress_level(src, fdepth)
     if engine == 3
         return lz.compress_tuned(src, odepth, oskip)
-    lz.compress(src, 5)
+    lz.compress(src, fdepth)
 
 ## Percent of the unfiltered size the delta-filtered sample must code under in the trial
 ## for an lz engine to take the stride. Calibrated on the bench corpus: image blocks trial
@@ -588,8 +589,9 @@ fn code_list(
 
 fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]) Packed
     nb := nblocks(data.len(), bsize)
-    od := opt_depths(depth)
-    fdepth := if depth > 0 then depth else 8
+    lvl := (env.get("CLOVE_LEVEL") else "{depth}").to_int() else depth
+    od := opt_depths(lvl)
+    fdepth := if lvl > 0 then lvl else if engine == 2 then 5 else 3
     # Locals, not `od.0` in the loop: a field access there makes `par for` run in order (conc.par.13).
     odepth := od.0
     oskip := od.1
@@ -3304,21 +3306,23 @@ struct Opts
 fn block_of(engine int) int
     if engine == 1 or engine == 3 then BLOCK_MAX else BLOCK_FAST
 
-## Level -1..-9 as (engine, block, depth); depth 0 is the engine's default. On the
-## bench corpus each level is no bigger than the one below it and no faster.
+## Level -1..-9 as (engine, block, level); the third value is the engine's own setting:
+## fast's parse level (1 to 3), lz's level (1 to 6), opt's search depth (its skip is a
+## quarter of it); 0 is the engine's default (fast 3, lz 5, opt 32). On the bench corpus
+## each level is smaller than the one below it and costs more CPU (-9 costs what -8 does).
 fn ladder(lvl int)(int, int, int)
     if lvl <= 1
-        return (4, BLOCK_FAST, 4)
+        return (4, BLOCK_FAST, 1)
     if lvl == 2
-        return (4, BLOCK_FAST, 8)
+        return (4, BLOCK_FAST, 2)
     if lvl == 3
-        return (4, BLOCK_FAST, 16)
+        return (4, BLOCK_FAST, 3)
     if lvl == 4
-        return (2, BLOCK_FAST, 0)
+        return (2, BLOCK_MAX, 4)
     if lvl == 5
-        return (3, BLOCK_FAST, 8)
+        return (3, BLOCK_MAX, 4)
     if lvl == 6
-        return (3, BLOCK_MAX, 16)
+        return (3, BLOCK_MAX, 32)
     if lvl == 7
         return (3, BLOCK_BIG, 32)
     if lvl == 8
