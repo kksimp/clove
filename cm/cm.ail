@@ -38,6 +38,10 @@ NSTATES := 175
 TCAP := 22
 RUNCAP := 40
 MIXCAP := 12
+## MS4 prototype settings (see compress_k); K = 1 is main.
+MS4_K := 1
+MS4_WARM := 0
+MS4_IL := 0
 
 ## squash/stretch as in the lpaq family: 12-bit probabilities, logits in -2047..2047.
 SQ := [
@@ -487,6 +491,10 @@ fn end_byte(mut m List[int], mut buf List[u8], mut mtab List[u32], b int)
 
 ## Compresses `d` to a self-contained block; `exe` as for new_m.
 pub fn compress(d List[u8], exe int) List[u8]
+    if MS4_K > 1 and d.len() >= 1048576
+        if MS4_IL > 0
+            return compress_il(d, exe)
+        return compress_k(d, exe, MS4_K, MS4_WARM)
     mut m := new_m(d.len(), exe)
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
     mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
@@ -515,6 +523,10 @@ pub fn compress(d List[u8], exe int) List[u8]
 
 ## Decodes `n` bytes. A damaged block gives wrong bytes, which the caller's CRC catches.
 pub fn decompress(src List[u8], n int, exe int) List[u8]
+    if MS4_K > 1 and n >= 1048576
+        if MS4_IL > 0
+            return decompress_il(src, n, exe)
+        return decompress_k(src, n, exe)
     mut m := new_m(n, exe)
     mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
     mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
@@ -538,6 +550,294 @@ pub fn decompress(src List[u8], n int, exe int) List[u8]
                 cs[2] = cs[2].shl(8).bit_and(4294967295).bit_or(nb)
                 pos += 1
     buf
+
+## MS4 prototype, for measurement only (not for merge). MS4_K = K cuts a block of 1 MB
+## or more into K contiguous parts, each coded as its own stream, in a `par for`.
+## MS4_WARM = W first codes the block's first W bytes once (stream 0), and every part
+## starts from a copy of that model. MS4_IL = 1 (with K = 2, W = 0) codes the two parts
+## alternately bit by bit on one thread; its bytes equal K=2's. The payload is K (1 byte),
+## W (4), the K stream lengths (4 each), then the streams.
+
+fn put4(mut out List[u8], v int)
+    out.push(v.shr(24).bit_and(255).to_u8())
+    out.push(v.shr(16).bit_and(255).to_u8())
+    out.push(v.shr(8).bit_and(255).to_u8())
+    out.push(v.bit_and(255).to_u8())
+
+fn get4(s List[u8], at int) int
+    s[at].to_int().shl(24) + s[at + 1].to_int().shl(16) + s[at + 2].to_int().shl(8) + s[at + 3].to_int()
+
+fn copy_u8(x List[u8]) List[u8]
+    [v for v in x]
+
+fn copy_u32(x List[u32]) List[u32]
+    [v for v in x]
+
+fn copy_int(x List[int]) List[int]
+    [v for v in x]
+
+fn enc_run(
+    mut m List[int],
+    mut t List[u8],
+    mut a1 List[u32],
+    mut a2 List[u32],
+    mut buf List[u8],
+    mut mtab List[u32],
+    mut cs List[int],
+    mut out List[u8],
+    d List[u8],
+    lo int,
+    hi int,
+)
+    mut p := lo
+    while p < hi
+        b := d[p].to_int()
+        mut i := 7
+        while i >= 0
+            code_bit(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, b.shr(i).bit_and(1))
+            while cs[0].bit_xor(cs[1]).bit_and(4278190080) == 0
+                out.push(cs[1].shr(24).to_u8())
+                cs[0] = cs[0].shl(8).bit_and(4294967295)
+                cs[1] = cs[1].shl(8).bit_and(4294967295).bit_or(255)
+            i -= 1
+        p += 1
+
+fn enc_flush(mut out List[u8], cs List[int])
+    put4(mut out, cs[0])
+
+fn enc_part(
+    m0 List[int],
+    t0 List[u8],
+    a10 List[u32],
+    a20 List[u32],
+    buf0 List[u8],
+    mtab0 List[u32],
+    cs0 List[int],
+    out0 List[u8],
+    cont bool,
+    d List[u8],
+    lo int,
+    hi int,
+) List[u8]
+    mut m := copy_int(m0)
+    mut t := copy_u8(t0)
+    mut a1 := copy_u32(a10)
+    mut a2 := copy_u32(a20)
+    mut buf := copy_u8(buf0)
+    mut mtab := copy_u32(mtab0)
+    mut cs := if cont then copy_int(cs0) else [0, 4294967295, 0]
+    mut out := if cont then copy_u8(out0) else List[u8]()
+    enc_run(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, mut out, d, lo, hi)
+    enc_flush(mut out, cs)
+    out
+
+fn head_k(outs List[List[u8]], k int, w int) List[u8]
+    mut res := List[u8]()
+    res.push(k.to_u8())
+    put4(mut res, w)
+    for j in 0..k
+        put4(mut res, outs[j].len())
+    for j in 0..k
+        res.extend(outs[j])
+    res
+
+pub fn compress_k(d List[u8], exe int, k int, warm int) List[u8]
+    n := d.len()
+    w := warm.min(n / k)
+    mut m := new_m(n, exe)
+    mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
+    mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
+    mut a1 := apm_init(256)
+    mut a2 := apm_init(65536)
+    mut buf := List[u8]()
+    set_idx(mut m, mut t)
+    mut cs := [0, 4294967295, 0]
+    mut out0 := List[u8]()
+    enc_run(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, mut out0, d, 0, w)
+    mut outs := [List[u8]() for _ in 0..k]
+    par for j in 0..k
+        lo := if j == 0 then w else j * n / k
+        outs[j] = enc_part(m, t, a1, a2, buf, mtab, cs, out0, j == 0, d, lo, (j + 1) * n / k)
+    head_k(outs, k, w)
+
+fn dec_run(
+    mut m List[int],
+    mut t List[u8],
+    mut a1 List[u32],
+    mut a2 List[u32],
+    mut buf List[u8],
+    mut mtab List[u32],
+    mut cs List[int],
+    src List[u8],
+    count int,
+)
+    mut c := 0
+    while c < count
+        mut b := 0
+        while b < 8
+            code_bit(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, -1)
+            while cs[0].bit_xor(cs[1]).bit_and(4278190080) == 0
+                cs[0] = cs[0].shl(8).bit_and(4294967295)
+                cs[1] = cs[1].shl(8).bit_and(4294967295).bit_or(255)
+                nb := if cs[3] < cs[4] then src[cs[3]].to_int() else 0
+                cs[2] = cs[2].shl(8).bit_and(4294967295).bit_or(nb)
+                cs[3] = cs[3] + 1
+            b += 1
+        c += 1
+
+## A decoder's coder over src[start..end]: x1, x2, x, the next byte, the end.
+fn dec_start(src List[u8], start int, end int) List[int]
+    mut x := 0
+    mut pos := start
+    for _ in 0..4
+        x = x.shl(8).bit_or(if pos < end then src[pos].to_int() else 0)
+        pos += 1
+    [0, 4294967295, x, pos, end]
+
+fn dec_part(
+    m0 List[int],
+    t0 List[u8],
+    a10 List[u32],
+    a20 List[u32],
+    buf0 List[u8],
+    mtab0 List[u32],
+    cs0 List[int],
+    cont bool,
+    src List[u8],
+    start int,
+    end int,
+    count int,
+) List[u8]
+    mut m := copy_int(m0)
+    mut t := copy_u8(t0)
+    mut a1 := copy_u32(a10)
+    mut a2 := copy_u32(a20)
+    mut buf := copy_u8(buf0)
+    mut mtab := copy_u32(mtab0)
+    mut cs := if cont then copy_int(cs0) else dec_start(src, start, end)
+    dec_run(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, src, count)
+    buf
+
+fn starts_k(src List[u8], k int) List[int]
+    mut st := List[int]()
+    mut at := 5 + 4 * k
+    for j in 0..k
+        st.push(at)
+        at += get4(src, 5 + 4 * j)
+    st.push(at)
+    st
+
+pub fn decompress_k(src List[u8], n int, exe int) List[u8]
+    k := src[0].to_int()
+    w := get4(src, 1)
+    st := starts_k(src, k)
+    mut m := new_m(n, exe)
+    mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
+    mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
+    mut a1 := apm_init(256)
+    mut a2 := apm_init(65536)
+    mut buf := List[u8]()
+    set_idx(mut m, mut t)
+    mut cs := dec_start(src, st[0], st[1])
+    dec_run(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, src, w)
+    mut outs := [List[u8]() for _ in 0..k]
+    par for j in 0..k
+        lo := if j == 0 then w else j * n / k
+        outs[j] = dec_part(m, t, a1, a2, buf, mtab, cs, j == 0, src, st[j], st[j + 1], (j + 1) * n / k - lo)
+    mut res := List[u8]()
+    for j in 0..k
+        res.extend(if j == 0 then outs[0] else outs[j][w..outs[j].len()])
+    res
+
+## Two parts, coded alternately bit by bit on one thread (the same bytes as compress_k(d, exe, 2, 0)).
+pub fn compress_il(d List[u8], exe int) List[u8]
+    n := d.len()
+    h := n / 2
+    mut m := new_m(n, exe)
+    mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
+    mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
+    mut a1 := apm_init(256)
+    mut a2 := apm_init(65536)
+    mut buf := List[u8]()
+    set_idx(mut m, mut t)
+    mut cs := [0, 4294967295, 0]
+    mut out := List[u8]()
+    mut m2 := new_m(n, exe)
+    mut t2 := [(0).to_u8() for _ in 0..NORD * (1).shl(m2[18])]
+    mut mtab2 := [(0).to_u32() for _ in 0..(1).shl(m2[19])]
+    mut b1 := apm_init(256)
+    mut b2 := apm_init(65536)
+    mut buf2 := List[u8]()
+    set_idx(mut m2, mut t2)
+    mut cs2 := [0, 4294967295, 0]
+    mut out2 := List[u8]()
+    mut p := 0
+    while p < h
+        x := d[p].to_int()
+        y := d[h + p].to_int()
+        mut i := 7
+        while i >= 0
+            code_bit(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, x.shr(i).bit_and(1))
+            code_bit(mut m2, mut t2, mut b1, mut b2, mut buf2, mut mtab2, mut cs2, y.shr(i).bit_and(1))
+            while cs[0].bit_xor(cs[1]).bit_and(4278190080) == 0
+                out.push(cs[1].shr(24).to_u8())
+                cs[0] = cs[0].shl(8).bit_and(4294967295)
+                cs[1] = cs[1].shl(8).bit_and(4294967295).bit_or(255)
+            while cs2[0].bit_xor(cs2[1]).bit_and(4278190080) == 0
+                out2.push(cs2[1].shr(24).to_u8())
+                cs2[0] = cs2[0].shl(8).bit_and(4294967295)
+                cs2[1] = cs2[1].shl(8).bit_and(4294967295).bit_or(255)
+            i -= 1
+        p += 1
+    enc_run(mut m2, mut t2, mut b1, mut b2, mut buf2, mut mtab2, mut cs2, mut out2, d, 2 * h, n)
+    enc_flush(mut out, cs)
+    enc_flush(mut out2, cs2)
+    head_k([out, out2], 2, 0)
+
+pub fn decompress_il(src List[u8], n int, exe int) List[u8]
+    h := n / 2
+    st := starts_k(src, 2)
+    mut m := new_m(n, exe)
+    mut t := [(0).to_u8() for _ in 0..NORD * (1).shl(m[18])]
+    mut mtab := [(0).to_u32() for _ in 0..(1).shl(m[19])]
+    mut a1 := apm_init(256)
+    mut a2 := apm_init(65536)
+    mut buf := List[u8]()
+    set_idx(mut m, mut t)
+    mut cs := dec_start(src, st[0], st[1])
+    mut m2 := new_m(n, exe)
+    mut t2 := [(0).to_u8() for _ in 0..NORD * (1).shl(m2[18])]
+    mut mtab2 := [(0).to_u32() for _ in 0..(1).shl(m2[19])]
+    mut b1 := apm_init(256)
+    mut b2 := apm_init(65536)
+    mut buf2 := List[u8]()
+    set_idx(mut m2, mut t2)
+    mut cs2 := dec_start(src, st[1], st[2])
+    mut p := 0
+    while p < h
+        mut i := 0
+        while i < 8
+            code_bit(mut m, mut t, mut a1, mut a2, mut buf, mut mtab, mut cs, -1)
+            code_bit(mut m2, mut t2, mut b1, mut b2, mut buf2, mut mtab2, mut cs2, -1)
+            while cs[0].bit_xor(cs[1]).bit_and(4278190080) == 0
+                cs[0] = cs[0].shl(8).bit_and(4294967295)
+                cs[1] = cs[1].shl(8).bit_and(4294967295).bit_or(255)
+                nb := if cs[3] < cs[4] then src[cs[3]].to_int() else 0
+                cs[2] = cs[2].shl(8).bit_and(4294967295).bit_or(nb)
+                cs[3] = cs[3] + 1
+            while cs2[0].bit_xor(cs2[1]).bit_and(4278190080) == 0
+                cs2[0] = cs2[0].shl(8).bit_and(4294967295)
+                cs2[1] = cs2[1].shl(8).bit_and(4294967295).bit_or(255)
+                nb2 := if cs2[3] < cs2[4] then src[cs2[3]].to_int() else 0
+                cs2[2] = cs2[2].shl(8).bit_and(4294967295).bit_or(nb2)
+                cs2[3] = cs2[3] + 1
+            i += 1
+        p += 1
+    dec_run(mut m2, mut t2, mut b1, mut b2, mut buf2, mut mtab2, mut cs2, src, n - 2 * h)
+    mut res := List[u8]()
+    res.extend(buf)
+    res.extend(buf2)
+    res
 
 @test fn state_machine_is_closed_and_numbered()
     st := build_states()
