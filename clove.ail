@@ -30,21 +30,24 @@ use std.hash
 
 MAGIC := b"CLV7"
 
-## Blocks per `par for` when packing `bsize`-byte blocks: about BATCH_BYTES of input,
-## clamped to one to four blocks per pool thread (four even out the chunks, conc.par.17)
-## and at least two: a written `par for` whose body calls a function goes to the pool
-## from two iterations (conc.par.14). Each block in flight holds its engine's scratch
-## (about 45 MB for a 4 MB opt block), so large blocks get fewer; the bytes do not change.
-## Decoding: `decode_batch`.
-fn batch_blocks(bsize int) int
+## Blocks per add batch (what `pack` gets at once) of `bsize`-byte blocks: about
+## BATCH_BYTES of input, one to four blocks per pool thread, at least two. Inside a batch
+## each thread takes the next block when it is done (see `pack`), so only the batch's end
+## waits on its slowest block; a batch holds its input, and each thread one block's
+## engine scratch. The bytes do not depend on the batch. Decoding: `decode_batch`.
+fn batch_blocks(bsize int, engine int) int
     t := task.threads()
-    (BATCH_BYTES / bsize.max(1)).max(t).min(4 * t).max(2)
+    bb := if engine == 3 then BATCH_OPT else BATCH_BYTES
+    (bb / bsize.max(1)).max(t).min(4 * t).max(2)
 
-## Input bytes per add batch (see `batch_blocks`): at 4 threads 16 blocks of 1 MB, 8 of
-## 4 MB. Measured on 84 MB of ELF, logs and text, opt -b 4096 at 4 threads: 16 MB (4
-## blocks, one per thread) waits on the slowest block of each batch (+10% wall); 32 MB
-## matches the old wall at about 760 MB peak; 64 MB is no faster and peaks near 1 GB.
+## Input bytes per add batch: at 4 threads 16 blocks of 1 MB, 8 of 4 MB.
 BATCH_BYTES := 33554432
+## opt's batch: each thread allocates its opt scratch once per batch (`pack`), so a longer
+## batch makes less garbage. On 84 MB of ELF, logs and text, opt -b 4096 at 4 threads: 32 MB
+## peaks 800-850 MB, 64 MB 780-805 MB (and 1 in 3 runs at 32 MB no longer reach 1 GB),
+## 128 MB about 780 MB with more input held. max gains nothing from it (its cm scratch is
+## per block) and peaks 10% higher at 64 MB.
+BATCH_OPT := 67108864
 
 BLOCK_FAST := 1048576
 ## Max mode's default trade (`--trade PCT`, pick.ail): a block is coded with fast when cm
@@ -190,13 +193,22 @@ fn opt_depths(depth int)(int, int)
     (d, skip)
 
 ## One block through the engine; `kind` is its executable filter (cm models machine code).
-fn code(src List[u8], engine int, kind int, fdepth int, odepth int, oskip int) List[u8]
+## `scr`: the opt engine's match-finder tables, reused across the blocks of one thread.
+fn code(
+    src List[u8],
+    engine int,
+    kind int,
+    fdepth int,
+    odepth int,
+    oskip int,
+    mut scr lz.OptScratch,
+) List[u8]
     if engine == 1
         return cm.compress(src, kind)
     if engine == 4
         return fast.compress_level(src, fdepth)
     if engine == 3
-        return lz.compress_tuned(src, odepth, oskip)
+        return lz.compress_tuned_in(src, odepth, oskip, mut scr)
     lz.compress(src, fdepth)
 
 ## Percent of the unfiltered size the delta-filtered sample must code under in the trial
@@ -490,6 +502,7 @@ fn code_block(
     fdepth int,
     odepth int,
     oskip int,
+    mut scr lz.OptScratch,
 ) Coded
     n := blk.len()
     small := n < SMALL_BLOCK
@@ -511,9 +524,10 @@ fn code_block(
                 odepth,
                 oskip,
                 mut used,
+                mut scr,
             ))
         else
-            w = code_list(blk, engine, 0, trade, small, fdepth, odepth, oskip, mut used)
+            w = code_list(blk, engine, 0, trade, small, fdepth, odepth, oskip, mut used, mut scr)
         if w.len() < n
             blen = w.len()
             best = Coded(payload: bytes.from_list(w), eng: codec_of(used) + (if f then 48 else 0))
@@ -555,7 +569,8 @@ fn code_src(
     oskip int,
 ) Coded
     mut used := engine
-    c := code_list(src, engine, kind, trade, small, fdepth, odepth, oskip, mut used)
+    mut scr := lz.opt_scratch()
+    c := code_list(src, engine, kind, trade, small, fdepth, odepth, oskip, mut used, mut scr)
     Coded(payload: bytes.from_list(c), eng: codec_of(used))
 
 ## `code_src` as a list, with the engine used in `used`.
@@ -569,11 +584,12 @@ fn code_list(
     odepth int,
     oskip int,
     mut used int,
+    mut scr lz.OptScratch,
 ) List[u8]
     if small
         mut c := fast.compress(src, 8)
         used = 4
-        l := lz.compress_tuned(src, odepth, oskip)
+        l := lz.compress_tuned_in(src, odepth, oskip, mut scr)
         if l.len() < c.len()
             c = l
             used = 3
@@ -585,7 +601,7 @@ fn code_list(
     if engine == 1
         return pick.code(src, kind, trade, mut used)
     used = engine
-    code(src, engine, kind, fdepth, odepth, oskip)
+    code(src, engine, kind, fdepth, odepth, oskip, mut scr)
 
 fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]) Packed
     nb := nblocks(data.len(), bsize)
@@ -599,11 +615,16 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
     mut crcs := [0 for _ in 0..nb]
     mut engs := [0 for _ in 0..nb]
     mut ents := [List[int]() for _ in 0..nb]
-    bt := batch_blocks(bsize)
-    mut first := 0
-    while first < nb
-        last := (first + bt).min(nb)
-        par for i in first..last
+    # One lane per pool thread; each takes the next block until none is left, so a slow
+    # block holds up no other lane, and keeps one set of opt match-finder tables for all
+    # its blocks (`lz.OptScratch`, zeroed per block). A block's bytes do not depend on
+    # which lane codes it.
+    lanes := task.threads().min(nb).max(1)
+    next := Atomic(0)
+    par for _ in 0..lanes
+        mut scr := lz.opt_scratch()
+        mut i := next.add(1)
+        while i < nb
             s := i * bsize
             e := (s + bsize).min(data.len())
             blk := [data[k] for k in s..e]
@@ -621,10 +642,10 @@ fn pack(data bytes, bsize int, engine int, trade int, depth int, kinds List[int]
             alt := cr[1]
             # The block is stored as a slice of `data` unless coding shrinks it; no copy of
             # it is held through the engine call.
-            r := code_block(blk, pl, alt, engine, trade, fdepth, odepth, oskip)
+            r := code_block(blk, pl, alt, engine, trade, fdepth, odepth, oskip, mut scr)
             engs[i] = r.eng
             parts[i] = if r.eng == 0 then data[s..e] else r.payload
-        first = last
+            i = next.add(1)
     clens := [q.len() for q in parts]
     # Bit 7: the block holds a NUL byte (its search entry's text flag is 0), so an
     # archive with no trailer still knows text from binary.
@@ -1353,7 +1374,7 @@ struct Writer
 
 ## Bytes in one batch: `add` packs when `buf` reaches it.
 fn Writer.batch(self) int
-    batch_blocks(self.bsize) * self.bsize
+    batch_blocks(self.bsize, self.engine) * self.bsize
 
 ## How many bytes the next piece may hold: up to the end of the current batch, so a
 ## batch never needs slicing out of `buf`.
@@ -1767,7 +1788,7 @@ fn cmd_add(
     fs.write_bytes(archive, header_bytes(bsize, w.pos, ents, w.clens, w.crcs, w.engines))?
     # Copy the packed blocks after the header a batch at a time, so memory does not grow
     # with the archive.
-    step := batch_blocks(bsize) * bsize
+    step := batch_blocks(bsize, engine) * bsize
     tsize := fs.metadata(tmp)?.size
     mut at := 0
     while at < tsize

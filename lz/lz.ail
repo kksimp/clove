@@ -544,11 +544,40 @@ fn lazy_of(level int) int
 ## for the positions inside a long match that is taken whole (the bench knobs
 ## CLOVE_OPT_DEPTH and CLOVE_OPT_SKIP; the defaults are what `compress` uses).
 pub fn compress_tuned(d List[u8], depth int, skip int) List[u8]
-    compress_opt(d, depth.max(1), skip.max(1))
+    mut sc := opt_scratch()
+    compress_opt(d, depth.max(1), skip.max(1), mut sc)
+
+## The opt parser's match-finder tables (bhead, son, h3), kept between blocks so a caller
+## that packs many blocks on one thread allocates them once (2n u32 for son: 32 MB for a
+## 4 MB block). `compress_opt` zeroes what it uses, so the bytes do not depend on reuse.
+pub struct OptScratch
+    bhead List[u32]
+    son List[u32]
+    h3 List[u32]
+
+pub fn opt_scratch() OptScratch
+    OptScratch(bhead: List[u32](), son: List[u32](), h3: List[u32]())
+
+## `compress_tuned` with the caller's scratch.
+pub fn compress_tuned_in(d List[u8], depth int, skip int, mut sc OptScratch) List[u8]
+    compress_opt(d, depth.max(1), skip.max(1), mut sc)
+
+## Sizes `t` to at least `n` entries and zeroes the first `n` (0 means no position): a
+## new list when `t` is too short, else a store loop (no garbage for the collector).
+fn zero_u32(mut t List[u32], n int)
+    if t.len() < n
+        t = [(0).to_u32() for _ in 0..n]
+        return
+    # while, not for: no parallel region per block (clove packs blocks in a par for)
+    mut i := 0
+    while i < n
+        t[i] = (0).to_u32()
+        i += 1
 
 pub fn compress(d List[u8], level int) List[u8]
     if level >= 9
-        return compress_opt(d, 32, 8)
+        mut sc := opt_scratch()
+        return compress_opt(d, 32, 8, mut sc)
     n := d.len()
     lazy := lazy_of(level)
     # Low-entropy blocks (delta-filtered pixels and samples, under 3 bits a byte) are
@@ -1268,12 +1297,12 @@ fn slot_fast(slt List[int], d int) int
 ## or more is taken as it is and ends the window. The decoder is the same as for
 ## the other levels. Prices change only when the window is coded, so the bit
 ## prices the parser asks for are tabled once per window.
-fn compress_opt(d List[u8], depth int, skip int) List[u8]
+fn compress_opt(d List[u8], depth int, skip int, mut scr OptScratch) List[u8]
     n := d.len()
     mut e := Enc(out: [], lo: 0, rng: 4294967295, cache: 0, csize: 1, p: [1024 for _ in 0..PROBS])
-    mut bhead := [(0).to_u32() for _ in 0..BMASK + 1]
-    mut son := [(0).to_u32() for _ in 0..2 * n]
-    mut h3 := [(0).to_u32() for _ in 0..65536]
+    zero_u32(mut scr.bhead, BMASK + 1)
+    zero_u32(mut scr.son, 2 * n)
+    zero_u32(mut scr.h3, 65536)
     mut reps := [0, 0, 0, 0]
     mut state := 0
     mut pos := 0
@@ -1385,9 +1414,9 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
             if p0 + MINLEN <= n
                 nc = bt_find(
                     d,
-                    mut bhead,
-                    mut son,
-                    mut h3,
+                    mut scr.bhead,
+                    mut scr.son,
+                    mut scr.h3,
                     p0,
                     MAXLEN.min(n - p0),
                     depth,
@@ -1422,7 +1451,15 @@ fn compress_opt(d List[u8], depth int, skip int) List[u8]
                 for k in 1..ln
                     q := p0 + k
                     if q + MINLEN <= n
-                        bt_insert(d, mut bhead, mut son, mut h3, q, MAXLEN.min(n - q), skip)
+                        bt_insert(
+                            d,
+                            mut scr.bhead,
+                            mut scr.son,
+                            mut scr.h3,
+                            q,
+                            MAXLEN.min(n - q),
+                            skip,
+                        )
                 fin = at + ln
                 at = fin
                 break
