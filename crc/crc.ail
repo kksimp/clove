@@ -50,12 +50,8 @@ fn crc32_big(d List[u8]) int
     mut c := 4294967295
     mut i := 0
     while i.wrapping_add(8) <= n
-        lo := c.bit_xor(d[i].to_int().wrapping_add(d[i.wrapping_add(1)].to_int().shl(8)).wrapping_add(d[i.wrapping_add(2)].to_int().shl(16)).wrapping_add(d[i.wrapping_add(3)].to_int().shl(24)))
-        hi := d[i.wrapping_add(4)]
-            .to_int()
-            .wrapping_add(d[i.wrapping_add(5)].to_int().shl(8))
-            .wrapping_add(d[i.wrapping_add(6)].to_int().shl(16))
-            .wrapping_add(d[i.wrapping_add(7)].to_int().shl(24))
+        lo := c.bit_xor(d.u32_le(i))
+        hi := d.u32_le(i.wrapping_add(4))
         c = t[lo.bit_and(255).wrapping_add(1792)]
             .bit_xor(t[lo.shr(8).bit_and(255).wrapping_add(1536)])
             .bit_xor(t[lo.shr(16).bit_and(255).wrapping_add(1280)])
