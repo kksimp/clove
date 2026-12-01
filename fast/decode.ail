@@ -161,7 +161,8 @@ pub fn decompress(src List[u8], n int) List[u8]
         return []
     lt := if lsum > 0 then ltable(lcnt, dsum == 0) else [BAD]
     dt := if dsum > 0 then dist_table(dcnt) else [0]
-    mut out := zeros(n)
+    # one zeroed allocation, not a loop
+    mut out := [(0).to_u8() for _ in 0..n]
     mut p := mstart
     mut acc := 0
     mut nb := 0
@@ -190,7 +191,7 @@ pub fn decompress(src List[u8], n int) List[u8]
         # a literal/length symbol and a distance symbol take at most 22 bits
         if nb <= 24
             if p.wrapping_add(4) <= mend
-                acc = acc.bit_or(src[p].to_int().wrapping_add(src[p.wrapping_add(1)].to_int().shl(8)).wrapping_add(src[p.wrapping_add(2)].to_int().shl(16)).wrapping_add(src[p.wrapping_add(3)].to_int().shl(24)).shl(nb))
+                acc = acc.bit_or(src.u32_le(p).shl(nb))
                 p = p.wrapping_add(4)
                 nb = nb.wrapping_add(32)
             else
@@ -214,7 +215,7 @@ pub fn decompress(src List[u8], n int) List[u8]
         # extra bits: up to 6 for a length and 19 for a distance
         if nb2 <= 24
             if p2.wrapping_add(4) <= end
-                acc2 = acc2.bit_or(src[p2].to_int().wrapping_add(src[p2.wrapping_add(1)].to_int().shl(8)).wrapping_add(src[p2.wrapping_add(2)].to_int().shl(16)).wrapping_add(src[p2.wrapping_add(3)].to_int().shl(24)).shl(nb2))
+                acc2 = acc2.bit_or(src.u32_le(p2).shl(nb2))
                 p2 = p2.wrapping_add(4)
                 nb2 = nb2.wrapping_add(32)
             else
@@ -251,21 +252,9 @@ pub fn decompress(src List[u8], n int) List[u8]
                 reps[0] = dist
         if dist > o or o.wrapping_add(ml) > n
             return []
-        copy_match(mut out, o.wrapping_sub(dist), o, ml)
+        # byte by byte forward: an overlap repeats the pattern (type.bytes.45)
+        out.copy_forward(o.wrapping_sub(dist), o, ml)
         o = o.wrapping_add(ml)
     if o != n or s0 != 0 or s1 != 0 or sd != 0
         return []
     out
-
-## `n` zero bytes. A filling comprehension costs 10 instructions a byte; doubling with
-## `extend` copies a word at a time.
-fn zeros(n int) List[u8]
-    mut z := [(0).to_u8() for _ in 0..n.min(256)]
-    while z.len() < n
-        k := (n - z.len()).min(z.len())
-        z.extend(z[0..k])
-    z
-
-fn copy_match(mut out List[u8], at int, o int, l int)
-    for i in 0..l
-        out[o + i] = out[at + i]

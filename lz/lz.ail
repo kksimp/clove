@@ -2011,8 +2011,7 @@ fn compress_opt(d List[u8], depth int, skip int, mut scr OptScratch) List[u8]
         e.shift_low()
     e.out
 
-## `n` zero bytes. A filling comprehension costs 10 instructions a byte; doubling with
-## `extend` copies a word at a time.
+## `n` zero bytes: a filling comprehension of zeros is one zeroed allocation.
 fn zeros(n int) List[u8]
     [(0).to_u8() for _ in 0..n]
 
@@ -2286,10 +2285,7 @@ pub fn decompress(src List[u8], n int) List[u8]
         at := pos - r0 - 1
         if at < 0 or pos + l > n
             return []
-        mut k := 0
-        while k < l
-            out[pos.wrapping_add(k)] = out[at.wrapping_add(k)]
-            k += 1
+        out.copy_forward(at, pos, l)
         pos = pos.wrapping_add(l)
         prev = out[pos.wrapping_sub(1)].to_int()
     out
