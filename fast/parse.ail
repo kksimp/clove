@@ -13,76 +13,67 @@ SKIP := 6
 fn hash4(v int) int
     v.wrapping_mul(789008181).shr(32 - HBITS).bit_and(HMASK)
 
-## The 4 bytes at each position as one little-endian word: n - 3 entries, so a word
-## exists at every position a match can start. Built once per block.
-fn words(d List[u8]) List[u32]
-    n := d.len()
-    if n < MINLEN
-        return List[u32]()
-    mut w := List[u32]()
-    mut v := d[0].to_int().shl(8) + d[1].to_int().shl(16) + d[2].to_int().shl(24)
-    # a while loop, and a mask that tells the compiler the value fits: 16 instructions a
-    # byte, against 29 for a counted for with a checked conversion
-    mut i := 3
-    while i < n
-        v = v.shr(8).bit_or(d[i].to_int().shl(24))
-        w.push(v.bit_and(4294967295).to_u32())
-        i += 1
-    w
-
-## How many bytes positions `a` < `b` share, from 4 (their first words are equal) up to
-## `limit` (4 or more, and b + limit <= n): 4 per step through the word table; the last
-## step compares the word ending at `limit`, which overlaps bytes already known equal.
-fn match_len(w List[u32], a int, b int, limit int) int
+## How many bytes positions `a` < `b` share, from 4 (their first 4 bytes are equal) up to
+## `limit` (4 or more, and b + limit <= n): 8 per step as one word compare, the first
+## differing byte from the count of trailing zero bits; the last step compares the 8 bytes
+## ending at `limit`, which overlap bytes already known equal.
+fn match_len(d List[u8], a int, b int, from int, limit int) int
     # a, b, k are block offsets (< 2^30): the wrapping adds cannot wrap
-    mut k := 4
-    while k.wrapping_add(4) <= limit
-        x := w[a.wrapping_add(k)].to_int().bit_xor(w[b.wrapping_add(k)].to_int())
+    mut k := from
+    while k.wrapping_add(8) <= limit
+        x := d.i64_le(a.wrapping_add(k)).bit_xor(d.i64_le(b.wrapping_add(k)))
         if x != 0
-            return k.wrapping_add(low_zero_bytes(x))
-        k = k.wrapping_add(4)
+            return k.wrapping_add(x.trailing_zeros().shr(3))
+        k = k.wrapping_add(8)
     if k == limit
         return k
-    e := limit.wrapping_sub(4)
-    x := w[a.wrapping_add(e)].to_int().bit_xor(w[b.wrapping_add(e)].to_int())
-    if x == 0 then limit else e.wrapping_add(low_zero_bytes(x))
-
-## The number of low zero bytes of a nonzero 32-bit value.
-fn low_zero_bytes(x int) int
-    if x.bit_and(255) != 0
-        return 0
-    if x.bit_and(65535) != 0
-        return 1
-    if x.bit_and(16777215) != 0 then 2 else 3
+    if limit < 8
+        # 5 to 7: a byte at a time
+        while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
+            k = k.wrapping_add(1)
+        return k
+    e := limit.wrapping_sub(8)
+    x := d.i64_le(a.wrapping_add(e)).bit_xor(d.i64_le(b.wrapping_add(e)))
+    if x == 0 then limit else e.wrapping_add(x.trailing_zeros().shr(3))
 
 ## The longest earlier match at `pos` as length + distance * 512 (one int, so no tuple is
 ## allocated); 0 when it is under MINLEN.
 ## The first of the longest among `depth` chain entries wins. A candidate is measured only
-## when its first 4 bytes match and so do the 4 bytes ending one past the best so far.
-fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int) int
+## when its byte one past the best so far matches and so do its first 4 bytes; one 8-byte
+## load tests those 4 and measures a match under 8 with no call.
+fn find(d List[u8], head List[u32], prev List[u32], pos int, n int, depth int) int
     # pos, n, c, best and the chain count are block offsets or small (< 2^30): the
     # wrapping arithmetic cannot wrap
     if pos.wrapping_add(MINLEN) > n
         return 0
     limit := MAXLEN.min(n.wrapping_sub(pos))
     lo := pos.wrapping_sub(WINDOW).max(0)
-    wp := w[pos]
+    wp := d.u32_le(pos)
     mut best := MINLEN - 1
     mut bd := 0
-    mut wb := wp
-    mut c := head[hash4(wp.to_int())].to_int().wrapping_sub(1)
+    mut bb := d[pos.wrapping_add(best)]
+    # the 8 bytes at pos, when the block has them (limit >= 8)
+    w8 := if limit >= 8 then d.i64_le(pos) else 0
+    mut c := head[hash4(wp)].to_int().wrapping_sub(1)
     mut left := depth
     while left > 0
         if c < lo
             break
-        if w[c.wrapping_add(best).wrapping_sub(3)] == wb and w[c] == wp
-            l := match_len(w, c, pos, limit)
+        if d[c.wrapping_add(best)] == bb
+            mut l := 0
+            if limit >= 8
+                # one load tests the first 4 bytes and measures a match under 8
+                x := d.i64_le(c).bit_xor(w8)
+                if x.bit_and(4294967295) == 0
+                    l = if x != 0 then x.trailing_zeros().shr(3) else match_len(d, c, pos, 8, limit)
+            elif d.u32_le(c) == wp
+                l = match_len(d, c, pos, 4, limit)
             if l > best
                 best = l
                 bd = pos.wrapping_sub(c)
                 if l >= limit
                     break
-                wb = w[pos.wrapping_add(best).wrapping_sub(3)]
+                bb = d[pos.wrapping_add(best)]
         c = prev[c].to_int().wrapping_sub(1)
         left = left.wrapping_sub(1)
     if best < MINLEN then 0 else best.wrapping_add(bd.shl(9))
@@ -91,23 +82,71 @@ fn find(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int) 
 ## the first of equal lengths wins (rep0 is cheapest). 0 when none reaches MINLEN.
 ## A distance is measured only when the first 4 bytes match and it reaches no further back
 ## than the block start.
-fn best_rep(w List[u32], pos int, n int, r0 int, r1 int, r2 int) int
+fn best_rep(d List[u8], pos int, n int, r0 int, r1 int, r2 int) int
     if pos + MINLEN > n
         return 0
-    wp := w[pos]
+    wp := d.u32_le(pos)
     limit := MAXLEN.min(n - pos)
     mut b := 0
     mut bd := 0
-    if r0 <= pos and w[pos - r0] == wp
-        b = match_len(w, pos - r0, pos, limit)
+    if r0 <= pos and d.u32_le(pos - r0) == wp
+        b = match_len(d, pos - r0, pos, 4, limit)
         bd = r0
-    if r1 <= pos and w[pos - r1] == wp
-        l1 := match_len(w, pos - r1, pos, limit)
+    if r1 <= pos and d.u32_le(pos - r1) == wp
+        l1 := match_len(d, pos - r1, pos, 4, limit)
         if l1 > b
             b = l1
             bd = r1
-    if r2 <= pos and w[pos - r2] == wp
-        l2 := match_len(w, pos - r2, pos, limit)
+    if r2 <= pos and d.u32_le(pos - r2) == wp
+        l2 := match_len(d, pos - r2, pos, 4, limit)
+        if l2 > b
+            b = l2
+            bd = r2
+    b + bd.shl(9)
+
+## best_rep under two more names, so that each call of a parse loop is the one call of its
+## function and is copied into the loop (native.inline.1 copies a function called from
+## several places only up to 48 instructions; the word loads take best_rep past that).
+## parse_into calls best_rep_at and best_rep_next, parse_into_small calls best_rep.
+fn best_rep_next(d List[u8], pos int, n int, r0 int, r1 int, r2 int) int
+    if pos + MINLEN > n
+        return 0
+    wp := d.u32_le(pos)
+    limit := MAXLEN.min(n - pos)
+    mut b := 0
+    mut bd := 0
+    if r0 <= pos and d.u32_le(pos - r0) == wp
+        b = match_len(d, pos - r0, pos, 4, limit)
+        bd = r0
+    if r1 <= pos and d.u32_le(pos - r1) == wp
+        l1 := match_len(d, pos - r1, pos, 4, limit)
+        if l1 > b
+            b = l1
+            bd = r1
+    if r2 <= pos and d.u32_le(pos - r2) == wp
+        l2 := match_len(d, pos - r2, pos, 4, limit)
+        if l2 > b
+            b = l2
+            bd = r2
+    b + bd.shl(9)
+
+fn best_rep_at(d List[u8], pos int, n int, r0 int, r1 int, r2 int) int
+    if pos + MINLEN > n
+        return 0
+    wp := d.u32_le(pos)
+    limit := MAXLEN.min(n - pos)
+    mut b := 0
+    mut bd := 0
+    if r0 <= pos and d.u32_le(pos - r0) == wp
+        b = match_len(d, pos - r0, pos, 4, limit)
+        bd = r0
+    if r1 <= pos and d.u32_le(pos - r1) == wp
+        l1 := match_len(d, pos - r1, pos, 4, limit)
+        if l1 > b
+            b = l1
+            bd = r1
+    if r2 <= pos and d.u32_le(pos - r2) == wp
+        l2 := match_len(d, pos - r2, pos, 4, limit)
         if l2 > b
             b = l2
             bd = r2
@@ -133,13 +172,13 @@ fn near(f int) int
 ## block: a head bucket then chains the positions of several hashes, and the walk skips
 ## those whose hash differs without counting them, so it meets the same candidates in the
 ## same order as `find` with the full table.
-fn find_small(w List[u32], head List[u32], prev List[u32], pos int, n int, depth int, hm int) int
+fn find_small(d List[u8], head List[u32], prev List[u32], pos int, n int, depth int, hm int) int
     if pos + MINLEN > n
         return 0
     limit := MAXLEN.min(n - pos)
     lo := (pos - WINDOW).max(0)
-    wp := w[pos]
-    h := hash4(wp.to_int())
+    wp := d.u32_le(pos)
+    h := hash4(wp)
     mut best := MINLEN - 1
     mut bd := 0
     mut wb := wp
@@ -148,15 +187,15 @@ fn find_small(w List[u32], head List[u32], prev List[u32], pos int, n int, depth
     while left > 0
         if c < lo
             break
-        if hash4(w[c].to_int()) == h
-            if w[c + best - 3] == wb and w[c] == wp
-                l := match_len(w, c, pos, limit)
+        if hash4(d.u32_le(c)) == h
+            if d.u32_le(c + best - 3) == wb and d.u32_le(c) == wp
+                l := match_len(d, c, pos, 4, limit)
                 if l > best
                     best = l
                     bd = pos - c
                     if l >= limit
                         break
-                    wb = w[pos + best - 3]
+                    wb = d.u32_le(pos + best - 3)
             left -= 1
         c = prev[c].to_int() - 1
     if best < MINLEN then 0 else best + bd.shl(9)
@@ -182,27 +221,19 @@ fn tok(t int, d int) u32
 ## Parses `d` into literals and matches. `depth` is the hash chain length (8 for the fast mode).
 fn parse(d List[u8], depth int) Toks
     n := d.len()
-    w := words(d)
     hm := (1).shl(head_bits(n)) - 1
     mut head := [(0).to_u32() for _ in 0..hm + 1]
     mut prev := [(0).to_u32() for _ in 0..n]
     mut toks := List[u32]()
     if hm == HMASK
-        parse_into(d, w, mut head, mut prev, mut toks, depth)
+        parse_into(d, mut head, mut prev, mut toks, depth)
     else
-        parse_into_small(d, w, mut head, mut prev, mut toks, depth, hm)
+        parse_into_small(d, mut head, mut prev, mut toks, depth, hm)
     Toks(toks: toks, n: n)
 
 ## The parse loop over list parameters (their lengths and data stay in registers);
 ## the tokens are pushed in order.
-fn parse_into(
-    d List[u8],
-    w List[u32],
-    mut head List[u32],
-    mut prev List[u32],
-    mut toks List[u32],
-    depth int,
-)
+fn parse_into(d List[u8], mut head List[u32], mut prev List[u32], mut toks List[u32], depth int)
     n := d.len()
     last := n - MINLEN
     mut misses := 0
@@ -212,22 +243,22 @@ fn parse_into(
     mut r1 := REP_INIT1
     mut r2 := REP_INIT2
     while pos < n
-        fr := find(w, head, prev, pos, n, depth)
+        fr := find(d, head, prev, pos, n, depth)
         mut f := near(fr)
         mut l := f.bit_and(511)
         # a match scores its length less the rough byte cost of a new distance (dist_cost);
         # a repeat match costs no distance bits
         mut sc := l - dist_cost(f)
         # a repeat match of MINLEN or more is in the hash chain, so find saw a match too
-        rp := if fr == 0 then 0 else best_rep(w, pos, n, r0, r1, r2)
+        rp := if fr == 0 then 0 else best_rep_at(d, pos, n, r0, r1, r2)
         if rp != 0 and rp.bit_and(511) >= sc
             f = rp
             l = rp.bit_and(511)
             sc = l
         if pos <= last
-            h := hash4(w[pos].to_int())
+            h := hash4(d.u32_le(pos))
             prev[pos] = head[h]
-            head[h] = (pos + 1).to_u32()
+            head[h] = (pos + 1).bit_and(4294967295).to_u32()
         if l == 0
             # incompressible stretches: after each 2^SKIP positions with no match, step one further
             step := 1 + misses.shr(SKIP)
@@ -242,10 +273,10 @@ fn parse_into(
         mut ml := l
         mut md := f.shr(9)
         if pos + 1 < n and l < 32
-            fr2 := find(w, head, prev, pos + 1, n, depth)
+            fr2 := find(d, head, prev, pos + 1, n, depth)
             mut f2 := near(fr2)
             mut sc2 := f2.bit_and(511) - dist_cost(f2)
-            rp2 := if fr2 == 0 then 0 else best_rep(w, pos + 1, n, r0, r1, r2)
+            rp2 := if fr2 == 0 then 0 else best_rep_next(d, pos + 1, n, r0, r1, r2)
             if rp2 != 0 and rp2.bit_and(511) >= sc2
                 f2 = rp2
                 sc2 = rp2.bit_and(511)
@@ -253,9 +284,9 @@ fn parse_into(
                 toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
                 if pos <= last
-                    h := hash4(w[pos].to_int())
+                    h := hash4(d.u32_le(pos))
                     prev[pos] = head[h]
-                    head[h] = (pos + 1).to_u32()
+                    head[h] = (pos + 1).bit_and(4294967295).to_u32()
                 ml = f2.bit_and(511)
                 md = f2.shr(9)
         toks.push(tok(256 + ml - MINLEN, md))
@@ -265,17 +296,19 @@ fn parse_into(
             r1 = r0
             r0 = md
         end := (pos + ml).min(last + 1)
+        # the word at p, rolled a byte a step from the word at pos (p + 3 < n)
+        mut v := if pos + 1 < end then d.u32_le(pos) else 0
         for p in pos + 1..end
-            h := hash4(w[p].to_int())
+            v = v.shr(8).bit_or(d[p + 3].to_int().shl(24))
+            h := hash4(v)
             prev[p] = head[h]
-            head[h] = (p + 1).to_u32()
+            head[h] = (p + 1).bit_and(4294967295).to_u32()
         pos += ml
 
 ## parse_into for a small block: the same loop with the hash masked by `hm` to a smaller
 ## head table and find_small for find (kept apart so the 1 MB block loop pays nothing).
 fn parse_into_small(
     d List[u8],
-    w List[u32],
     mut head List[u32],
     mut prev List[u32],
     mut toks List[u32],
@@ -291,22 +324,22 @@ fn parse_into_small(
     mut r1 := REP_INIT1
     mut r2 := REP_INIT2
     while pos < n
-        fr := find_small(w, head, prev, pos, n, depth, hm)
+        fr := find_small(d, head, prev, pos, n, depth, hm)
         mut f := near(fr)
         mut l := f.bit_and(511)
         # a match scores its length less the rough byte cost of a new distance (dist_cost);
         # a repeat match costs no distance bits
         mut sc := l - dist_cost(f)
         # a repeat match of MINLEN or more is in the hash chain, so find saw a match too
-        rp := if fr == 0 then 0 else best_rep(w, pos, n, r0, r1, r2)
+        rp := if fr == 0 then 0 else best_rep(d, pos, n, r0, r1, r2)
         if rp != 0 and rp.bit_and(511) >= sc
             f = rp
             l = rp.bit_and(511)
             sc = l
         if pos <= last
-            h := hash4(w[pos].to_int()).bit_and(hm)
+            h := hash4(d.u32_le(pos)).bit_and(hm)
             prev[pos] = head[h]
-            head[h] = (pos + 1).to_u32()
+            head[h] = (pos + 1).bit_and(4294967295).to_u32()
         if l == 0
             # incompressible stretches: after each 2^SKIP positions with no match, step one further
             step := 1 + misses.shr(SKIP)
@@ -321,10 +354,10 @@ fn parse_into_small(
         mut ml := l
         mut md := f.shr(9)
         if pos + 1 < n and l < 32
-            fr2 := find_small(w, head, prev, pos + 1, n, depth, hm)
+            fr2 := find_small(d, head, prev, pos + 1, n, depth, hm)
             mut f2 := near(fr2)
             mut sc2 := f2.bit_and(511) - dist_cost(f2)
-            rp2 := if fr2 == 0 then 0 else best_rep(w, pos + 1, n, r0, r1, r2)
+            rp2 := if fr2 == 0 then 0 else best_rep(d, pos + 1, n, r0, r1, r2)
             if rp2 != 0 and rp2.bit_and(511) >= sc2
                 f2 = rp2
                 sc2 = rp2.bit_and(511)
@@ -332,9 +365,9 @@ fn parse_into_small(
                 toks.push(tok(d[pos].to_int(), 0))
                 pos += 1
                 if pos <= last
-                    h := hash4(w[pos].to_int()).bit_and(hm)
+                    h := hash4(d.u32_le(pos)).bit_and(hm)
                     prev[pos] = head[h]
-                    head[h] = (pos + 1).to_u32()
+                    head[h] = (pos + 1).bit_and(4294967295).to_u32()
                 ml = f2.bit_and(511)
                 md = f2.shr(9)
         toks.push(tok(256 + ml - MINLEN, md))
@@ -344,10 +377,13 @@ fn parse_into_small(
             r1 = r0
             r0 = md
         end := (pos + ml).min(last + 1)
+        # the word at p, rolled a byte a step from the word at pos (p + 3 < n)
+        mut v := if pos + 1 < end then d.u32_le(pos) else 0
         for p in pos + 1..end
-            h := hash4(w[p].to_int()).bit_and(hm)
+            v = v.shr(8).bit_or(d[p + 3].to_int().shl(24))
+            h := hash4(v).bit_and(hm)
             prev[p] = head[h]
-            head[h] = (p + 1).to_u32()
+            head[h] = (p + 1).bit_and(4294967295).to_u32()
         pos += ml
 
 ## Levels 1 and 2 (`parse_quick`): log2 of the hash buckets for a 1 MB block.
