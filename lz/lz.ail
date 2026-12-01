@@ -344,32 +344,67 @@ fn rep_push(mut reps List[int], d int)
 ## Here and in ins, find and the level 1 to 6 loop, `wrapping_*` marks arithmetic
 ## that can't overflow: positions and lengths are under 2^31, v under 2^32 and the
 ## multiplier under 2^30.
-fn hash4(d List[u8], pos int) int
-    v := d[pos]
-        .to_int()
-        .wrapping_add(d[pos.wrapping_add(1)].to_int().shl(8))
-        .wrapping_add(d[pos.wrapping_add(2)].to_int().shl(16))
-        .wrapping_add(d[pos.wrapping_add(3)].to_int().shl(24))
+## The hash of the 4 bytes `v` (`d.u32_le(pos)`). The word is read by the caller: a
+## function with a byte-list read is not copied into its callers (its trap path makes
+## a call), and this one is.
+fn hash4(v int) int
     v.wrapping_mul(789008181).shr(20).bit_and(HMASK)
 
 fn ins(mut head List[u32], mut prev List[u32], d List[u8], pos int, n int)
     if pos.wrapping_add(MINLEN) <= n
-        h := hash4(d, pos)
+        h := hash4(d.u32_le(pos))
         prev[pos] = head[h]
         head[h] = pos.wrapping_add(1).to_u32()
 
-## The match length at `a` and `b` from `l` bytes already known equal, up to `limit`.
+## The match length at `a` and `b` from `l` bytes already known equal, up to `limit`:
+## 16 bytes a step in two 8-byte compares, the first differing byte from the
+## differing word's trailing zero bits (little-endian: the lowest byte is first),
+## then 8 and 1 at a time. The caller checks b + limit <= d.len().
 fn match_from(d List[u8], a int, b int, l int, limit int) int
     mut k := l
+    while k.wrapping_add(16) <= limit
+        x := d.i64_le(a.wrapping_add(k)).bit_xor(d.i64_le(b.wrapping_add(k)))
+        if x != 0
+            return k.wrapping_add(x.trailing_zeros().shr(3))
+        y := d
+            .i64_le(a.wrapping_add(k).wrapping_add(8))
+            .bit_xor(d.i64_le(b.wrapping_add(k).wrapping_add(8)))
+        if y != 0
+            return k.wrapping_add(8).wrapping_add(y.trailing_zeros().shr(3))
+        k = k.wrapping_add(16)
+    while k.wrapping_add(8) <= limit
+        x := d.i64_le(a.wrapping_add(k)).bit_xor(d.i64_le(b.wrapping_add(k)))
+        if x != 0
+            return k.wrapping_add(x.trailing_zeros().shr(3))
+        k = k.wrapping_add(8)
     while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
         k = k.wrapping_add(1)
     k
 
 fn match_len(d List[u8], a int, b int, limit int) int
-    mut k := 0
-    while k < limit and d[a.wrapping_add(k)] == d[b.wrapping_add(k)]
-        k = k.wrapping_add(1)
-    k
+    match_from(d, a, b, 0, limit)
+
+## How many of the 8 bytes at `a` and `b` match before the first that differs, 8
+## when all do (trailing_zeros of 0 is 64). The caller checks both reads are inside
+## `d`. No loop, so it is copied into a caller's loop.
+fn word_eq(d List[u8], a int, b int) int
+    d.i64_le(a).bit_xor(d.i64_le(b)).trailing_zeros().shr(3)
+
+## The chain walk of find and find_all from `cand` (a position plus one, 0 for none)
+## with `tries` steps left, up to the first candidate c whose byte at c + `off` is
+## `want`: returns that candidate (or 0) * 2^20 + the steps left. Its own function
+## so the walk keeps its few values in registers; inside find's loop they spill.
+## Positions are under 2^31 and tries under 2^20, so the packing never wraps.
+fn chain_skip(d List[u8], prev List[u32], cand int, tries int, off int, want u8) int
+    mut cd := cand
+    mut t := tries
+    while cd > 0 and t > 0
+        c := cd.wrapping_sub(1)
+        if d[c.wrapping_add(off)] == want
+            return cd.shl(20).wrapping_add(t)
+        cd = prev[c].to_int()
+        t = t.wrapping_sub(1)
+    cd.shl(20).wrapping_add(t)
 
 ## The longest earlier match for `pos` of at least `minl` bytes, packed as
 ## (distance - 1) * 512 + length, 0 if none. An int, not a tuple: a tuple result is
@@ -386,24 +421,35 @@ fn find(d List[u8], prev List[u32], head List[u32], pos int, n int, depth int, m
     mut gl := 0
     mut gd := 0
     mut bg := -1000
-    mut cand := head[hash4(d, pos)].to_int()
+    mut cand := head[hash4(d.u32_le(pos))].to_int()
     mut tries := depth
     mut want := d[pos.wrapping_add(best)]
-    while cand > 0 and tries > 0
+    while true
+        sk := chain_skip(d, prev, cand, tries, best, want)
+        cand = sk.shr(20)
+        tries = sk.bit_and(1048575)
+        if cand == 0 or tries == 0
+            break
         c := cand.wrapping_sub(1)
-        if d[c.wrapping_add(best)] == want
-            l := match_len(d, c, pos, limit)
-            if l > best
-                best = l
-                bd = pos.wrapping_sub(c).wrapping_sub(1)
-                g := l * lw - bits_of(bd + 1)
-                if g >= bg
-                    bg = g
-                    gl = l
-                    gd = bd
-                if l >= limit
-                    break
-                want = d[pos.wrapping_add(best)]
+        # c < pos and pos + 8 <= pos + limit <= n: the word reads are in the block
+        mut l := 0
+        if limit >= 8
+            l = word_eq(d, c, pos)
+            if l == 8
+                l = match_from(d, c, pos, 8, limit)
+        else
+            l = match_from(d, c, pos, 0, limit)
+        if l > best
+            best = l
+            bd = pos.wrapping_sub(c).wrapping_sub(1)
+            g := l * lw - bits_of(bd + 1)
+            if g >= bg
+                bg = g
+                gl = l
+                gd = bd
+            if l >= limit
+                break
+            want = d[pos.wrapping_add(best)]
         cand = prev[c].to_int()
         tries = tries.wrapping_sub(1)
     if best < minl
@@ -419,9 +465,16 @@ fn find_rep(d List[u8], reps List[int], pos int, limit int) int
     mut k := 0
     while k < 4
         r := pos.wrapping_sub(reps[k]).wrapping_sub(1)
-        # a repeat needs 2 bytes: most positions fail the first two compares
+        # a repeat needs 2 bytes: most positions fail the first two compares. Then the
+        # next 8 in one compare: r < pos, so with limit >= 10 both reads are in the block.
         if r >= 0 and d[r] == d[pos] and d[r.wrapping_add(1)] == d[pos.wrapping_add(1)]
-            l := match_from(d, r, pos, 2, limit)
+            mut l := 2
+            if limit >= 10
+                l = word_eq(d, r.wrapping_add(2), pos.wrapping_add(2)).wrapping_add(2)
+                if l == 10
+                    l = match_from(d, r, pos, 10, limit)
+            else
+                l = match_from(d, r, pos, 2, limit)
             if l.shl(2) > out
                 out = l.shl(2).wrapping_add(k)
         k = k.wrapping_add(1)
@@ -708,22 +761,33 @@ fn find_all(
         return 0
     mut best := minl - 1
     mut nc := 0
-    mut cand := head[hash4(d, pos)].to_int()
+    mut cand := head[hash4(d.u32_le(pos))].to_int()
     mut tries := depth
     mut want := d[pos.wrapping_add(best)]
     # Wrapping operations: positions and lengths are under 2^31, nc under MAXLEN.
-    while cand > 0 and tries > 0
+    while true
+        sk := chain_skip(d, prev, cand, tries, best, want)
+        cand = sk.shr(20)
+        tries = sk.bit_and(1048575)
+        if cand == 0 or tries == 0
+            break
         c := cand.wrapping_sub(1)
-        if d[c.wrapping_add(best)] == want
-            l := match_len(d, c, pos, limit)
-            if l > best
-                best = l
-                cc[nc] = l
-                cc[nc.wrapping_add(SC_D)] = pos.wrapping_sub(c).wrapping_sub(1)
-                nc = nc.wrapping_add(1)
-                if l >= limit
-                    break
-                want = d[pos.wrapping_add(best)]
+        # c < pos and pos + 8 <= pos + limit <= n: the word reads are in the block
+        mut l := 0
+        if limit >= 8
+            l = word_eq(d, c, pos)
+            if l == 8
+                l = match_from(d, c, pos, 8, limit)
+        else
+            l = match_from(d, c, pos, 0, limit)
+        if l > best
+            best = l
+            cc[nc] = l
+            cc[nc.wrapping_add(SC_D)] = pos.wrapping_sub(c).wrapping_sub(1)
+            nc = nc.wrapping_add(1)
+            if l >= limit
+                break
+            want = d[pos.wrapping_add(best)]
         cand = prev[c].to_int()
         tries = tries.wrapping_sub(1)
     nc
@@ -1472,14 +1536,10 @@ fn step_state(s int, mut nr List[int], j int, at int, code int) int
 ## (it becomes the bucket's root) and writes every longer match
 ## into cl/cd as (length, distance - 1) and returns how many. `cut` bounds the
 ## nodes visited. Positions are stored plus one so that 0 is "none".
-fn bhash(d List[u8], pos int) int
+fn bhash(v4 int) int
     # v3 < 2^24 and v4 < 2^32, so v * 789008181 < 2^62: the wrapping operations here
     # never wrap. The 4-byte hash (BMASK) in the high bits, the 3-byte one in the low 16.
-    v3 := d[pos]
-        .to_int()
-        .wrapping_add(d[pos.wrapping_add(1)].to_int().shl(8))
-        .wrapping_add(d[pos.wrapping_add(2)].to_int().shl(16))
-    v4 := v3.wrapping_add(d[pos.wrapping_add(3)].to_int().shl(24))
+    v3 := v4.bit_and(16777215)
     h := v4.wrapping_mul(789008181).shr(30).bit_and(BMASK)
     h.shl(16).bit_or(v3.wrapping_mul(789008181).shr(14).bit_and(65535))
 
@@ -1496,10 +1556,13 @@ fn bt_find(
     mut cl List[int],
     mut cd List[int],
 ) int
-    hh := bhash(d, pos)
+    # pos + 4 <= n (the caller)
+    v4 := d.u32_le(pos)
+    hh := bhash(v4)
     h := hh.shr(16)
     k3 := hh.bit_and(65535)
-    me := pos.wrapping_add(1).to_u32()
+    # pos + 1 < 2^32 (a block is at most 1 GB): the mask only drops to_u32's test
+    me := pos.wrapping_add(1).bit_and(4294967295).to_u32()
     mut cu := bhead[h]
     bhead[h] = me
     mut ptr0 := pos.wrapping_mul(2).wrapping_add(1)
@@ -1511,11 +1574,15 @@ fn bt_find(
     # the nearest earlier 3 bytes, for the short matches the 4-byte tree can't see
     c3 := h3[k3].to_int().wrapping_sub(1)
     h3[k3] = me
-    if c3 >= 0
-        and d[c3] == d[pos]
-        and d[c3.wrapping_add(1)] == d[pos.wrapping_add(1)]
-        and d[c3.wrapping_add(2)] == d[pos.wrapping_add(2)]
-        best = match_from(d, c3, pos, 3, limit)
+    # c3 < pos, so its 4-byte read is in the block
+    if c3 >= 0 and d.u32_le(c3).bit_xor(v4).bit_and(16777215) == 0
+        # then the next 8 bytes in one compare (in the block when limit >= 11)
+        if limit >= 11
+            best = word_eq(d, c3.wrapping_add(3), pos.wrapping_add(3)).wrapping_add(3)
+            if best == 11
+                best = match_from(d, c3, pos, 11, limit)
+        else
+            best = match_from(d, c3, pos, 3, limit)
         cl[0] = best
         cd[0] = pos.wrapping_sub(c3).wrapping_sub(1)
         nc = 1
@@ -1523,7 +1590,25 @@ fn bt_find(
     while left > 0 and cu.to_int() > 0
         c := cu.to_int().wrapping_sub(1)
         left = left.wrapping_sub(1)
-        l := match_from(d, c, pos, len0.min(len1), limit)
+        # The first 8 bytes from the known length in one compare, and the side of the
+        # tree from the lowest differing byte of the same words (bytes compare
+        # unsigned: each is masked to 0..255 after the shift). c < pos, so with
+        # l + 8 <= limit both reads end inside the block.
+        mut l := len0.min(len1)
+        mut lt := false
+        mut t := 64
+        if l.wrapping_add(8) <= limit
+            wc := d.i64_le(c.wrapping_add(l))
+            wp := d.i64_le(pos.wrapping_add(l))
+            t = wc.bit_xor(wp).trailing_zeros()
+            if t < 64
+                sh := t.bit_and(56)
+                lt = wc.shr(sh).bit_and(255) < wp.shr(sh).bit_and(255)
+                l = l.wrapping_add(t.shr(3))
+            else
+                l = match_from(d, c, pos, l.wrapping_add(8), limit)
+        else
+            l = match_from(d, c, pos, l, limit)
         if l > best
             best = l
             cl[nc] = l
@@ -1532,11 +1617,14 @@ fn bt_find(
         if l >= GOOD
             left = left.min(2)
         c2 := c.wrapping_mul(2)
-        if l >= limit
-            son[ptr1] = son[c2]
-            son[ptr0] = son[c2.wrapping_add(1)]
-            return nc
-        if d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+        # only a slow-path match can reach limit (t < 64 ends under l + 8 <= limit)
+        if t == 64
+            if l >= limit
+                son[ptr1] = son[c2]
+                son[ptr0] = son[c2.wrapping_add(1)]
+                return nc
+            lt = d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+        if lt
             son[ptr1] = cu
             ptr1 = c2.wrapping_add(1)
             cu = son[ptr1]
@@ -1561,9 +1649,10 @@ fn bt_insert(
     limit int,
     cut int,
 )
-    hh := bhash(d, pos)
+    hh := bhash(d.u32_le(pos))
     h := hh.shr(16)
-    me := pos.wrapping_add(1).to_u32()
+    # pos + 1 < 2^32 (a block is at most 1 GB): the mask only drops to_u32's test
+    me := pos.wrapping_add(1).bit_and(4294967295).to_u32()
     mut cu := bhead[h]
     bhead[h] = me
     h3[hh.bit_and(65535)] = me
@@ -1575,15 +1664,36 @@ fn bt_insert(
     while left > 0 and cu.to_int() > 0
         c := cu.to_int().wrapping_sub(1)
         left = left.wrapping_sub(1)
-        l := match_from(d, c, pos, len0.min(len1), limit)
+        # The first 8 bytes from the known length in one compare, and the side of the
+        # tree from the lowest differing byte of the same words (bytes compare
+        # unsigned: each is masked to 0..255 after the shift). c < pos, so with
+        # l + 8 <= limit both reads end inside the block.
+        mut l := len0.min(len1)
+        mut lt := false
+        mut t := 64
+        if l.wrapping_add(8) <= limit
+            wc := d.i64_le(c.wrapping_add(l))
+            wp := d.i64_le(pos.wrapping_add(l))
+            t = wc.bit_xor(wp).trailing_zeros()
+            if t < 64
+                sh := t.bit_and(56)
+                lt = wc.shr(sh).bit_and(255) < wp.shr(sh).bit_and(255)
+                l = l.wrapping_add(t.shr(3))
+            else
+                l = match_from(d, c, pos, l.wrapping_add(8), limit)
+        else
+            l = match_from(d, c, pos, l, limit)
         if l >= GOOD
             left = left.min(2)
         c2 := c.wrapping_mul(2)
-        if l >= limit
-            son[ptr1] = son[c2]
-            son[ptr0] = son[c2.wrapping_add(1)]
-            return
-        if d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+        # only a slow-path match can reach limit (t < 64 ends under l + 8 <= limit)
+        if t == 64
+            if l >= limit
+                son[ptr1] = son[c2]
+                son[ptr0] = son[c2.wrapping_add(1)]
+                return
+            lt = d[c.wrapping_add(l)] < d[pos.wrapping_add(l)]
+        if lt
             son[ptr1] = cu
             ptr1 = c2.wrapping_add(1)
             cu = son[ptr1]
@@ -1629,31 +1739,34 @@ fn price_run(
 ## The match length of each of the four repeat distances at node `at` (position
 ## p0), into rls[k], 0 when under two bytes. Returns the longest as k * 1024 + length.
 fn rep_lens(d List[u8], nr List[int], mut rls List[int], at int, p0 int, lim int) int
-    rls[0] = 0
-    rls[1] = 0
-    rls[2] = 0
-    rls[3] = 0
     if lim < 2
+        rls[0] = 0
+        rls[1] = 0
+        rls[2] = 0
+        rls[3] = 0
         return 0
     # Wrapping operations: positions and lengths are under 2^32 (see price_run), and
     # q = p0 - rk is at least 1 where it is used.
-    b0 := d[p0]
-    b1 := d[p0.wrapping_add(1)]
+    w0 := d.u16_le(p0)
     r0 := at.wrapping_mul(4)
     mut best := 0
     mut k := 0
     while k < 4
+        mut rl := 0
         q := p0.wrapping_sub(nr[r0.wrapping_add(k)])
-        if q > 0 and d[q.wrapping_sub(1)] == b0 and d[q] == b1
-            rl := match_len(
-                d,
-                q.wrapping_add(1),
-                p0.wrapping_add(2),
-                lim.wrapping_sub(2),
-            ).wrapping_add(2)
-            rls[k] = rl
+        if q > 0 and d.u16_le(q.wrapping_sub(1)) == w0
+            # then the next 8 bytes in one compare: q <= p0, so with lim >= 10 both
+            # reads end inside the block
+            rl = 2
+            if lim >= 10
+                rl = word_eq(d, q.wrapping_add(1), p0.wrapping_add(2)).wrapping_add(2)
+                if rl == 10
+                    rl = match_from(d, q.wrapping_sub(1), p0, 10, lim)
+            else
+                rl = match_from(d, q.wrapping_sub(1), p0, 2, lim)
             if rl > best.bit_and(1023)
                 best = k.wrapping_mul(1024).wrapping_add(rl)
+        rls[k] = rl
         k = k.wrapping_add(1)
     best
 
