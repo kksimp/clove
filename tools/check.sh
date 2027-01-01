@@ -10,11 +10,12 @@ have=$(git -C "$ail_dir" rev-parse --short=8 HEAD 2>/dev/null || echo none)
 [ "$have" = "${pin:0:8}" ] || echo "note: $ail_dir is at $have, .ail-version pins $pin"
 ail="$ail_dir/ail"
 fails=0
+export AIL_FIX=0  # the gate only reads: no automatic source fixes (AIL v0.3.0 and later)
 red() { fails=$((fails+1)); echo "RED $1"; }
 files=$(git ls-files '*.ail')
 # shellcheck disable=SC2086
 "$ail" fmt --check $files >/dev/null 2>&1 || red "fmt: run $ail fmt on the files above"
-"$ail" check . >/dev/null 2>&1 || red "$ail check ."
+"$ail" check --no-tests . >/dev/null 2>&1 || red "$ail check --no-tests ."  # the tests run below
 # `ail test FILE` loads one file, so a module split over several files (fast/) is tested through a
 # root file that uses it (fast_test.ail runs the module's own tests too). A skipped test is a failure.
 for f in $(grep -l '^@test' $files); do
